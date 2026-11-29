@@ -6,6 +6,11 @@ starts with picture, sound and controller, and a Training match plays at
 60 frames per second. Little beyond that has been played; see "Known
 problems".
 
+> **Unofficial fork, not meant to be merged upstream.** This is an independent
+> PS5 port kept alongside
+> [davidptrssvea/Table-Tennis-Rockstar-PC](https://github.com/davidptrssvea/Table-Tennis-Rockstar-PC).
+> Please do not report problems with it to that project.
+
 Like the Windows build, nothing from the game is distributed: the game code is
 generated on your machine from your own disc image, and the game data is
 extracted from it into the title folder.
@@ -96,6 +101,25 @@ for example:
 | L3 + R3 + touch pad click | a ten-second sampling profile of every runtime thread in `/data/rexglue/profile`; read it with `tools/read_profile.py DIR` |
 | `--ps5_thread_dump_seconds=N` | every N seconds, each thread's stack in `/data/rexglue/threads`, for a hang; read with `tools/read_thread_dump.py` |
 | `-DTT_PS5_HEAP_DEBUG=ON` (cmake) | red zones and a quarantine on every allocation, reported in `/data/rexglue/heap_debug.log` |
+
+## Keeping up with upstream
+
+The fork is laid out like other console forks of recompilation projects:
+`main` mirrors upstream's `main` and is never committed to, and the port lives
+on the `prospero` branch. Every PS5 file is under `ps5/` and no upstream file
+is edited, so merging upstream does not conflict.
+
+```sh
+ps5/tools/sync-upstream.sh --check   # what upstream has that this branch doesn't
+ps5/tools/sync-upstream.sh           # update main, merge into prospero
+```
+
+The script lists the upstream changes the console build has to follow by
+hand: new native edits that call host functions (`ps5/src` must define them),
+a new SDK version (`sdk-patches/` apply to one SDK commit), and the PC host
+features ported into `src/game_hooks.cpp`. Upstream's release audit
+(`project/tools/package_source.py --audit-index`) reports `ps5/` as files
+outside its allowlist on this branch; that is expected.
 
 ## What has been checked
 
