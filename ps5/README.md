@@ -144,7 +144,9 @@ outside its allowlist on this branch; that is expected.
 ## Not there yet
 
 - Most of the PC host's additions: settings menu, photo mode, achievements UI,
-  button prompts, ultrawide, online play, updater. The console host has the
+  ultrawide, online play, updater. PlayStation button icons are in (the
+  Windows project's `project/src/button_prompts.cpp`, built unchanged;
+  `--button_prompts=xbox` shows the original ones). The console host has the
   game's required edits (offline sign-in answers, tolerated null calls), the
   intro skip and 60 FPS pacing; `--intro_skip=false` and `--game_language=fr`
   (`de`, `es`, `it`) are available in `rex_args.txt`.

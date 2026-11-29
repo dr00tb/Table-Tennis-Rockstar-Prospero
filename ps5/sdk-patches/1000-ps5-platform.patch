@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 9b3cdf5..04c5572 100644
+index 9b3cdf5..926f2b7 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -22,6 +22,9 @@ option(REXGLUE_BUILD_TESTS       "Build PPC instruction and unit tests" OFF)
@@ -34,7 +34,22 @@ index 9b3cdf5..04c5572 100644
      if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
          set(REX_PLATFORM "win-amd64")
      elseif(REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
-@@ -259,8 +266,11 @@ add_subdirectory(src/audio)
+@@ -186,9 +193,13 @@ add_compile_definitions(REXGLUE_BUILD_CONFIG="$<CONFIG>")
+ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/rex_pch.cmake)
+ 
+ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/rex_version.cmake)
++# SOURCE_DIR: the SDK's own checkout, not the top-level project's. Built as a
++# subdirectory (the PS5 title does that), the default would read the tags of
++# the embedding repository as if they were SDK versions.
+ rex_resolve_version(REXGLUE_FULL_VERSION
+     FLOOR_MAJOR ${PROJECT_VERSION_MAJOR}
+-    FLOOR_MINOR ${PROJECT_VERSION_MINOR})
++    FLOOR_MINOR ${PROJECT_VERSION_MINOR}
++    SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+ 
+ # Strip the -id trailer (if any) for the numeric-only version.
+ string(REGEX REPLACE "-.*$" "" REXGLUE_NUMERIC_VERSION "${REXGLUE_FULL_VERSION}")
+@@ -259,8 +270,11 @@ add_subdirectory(src/audio)
  add_subdirectory(src/graphics)
  add_subdirectory(src/system)
  add_subdirectory(src/kernel)
@@ -48,7 +63,7 @@ index 9b3cdf5..04c5572 100644
  
  # Add tests subdirectory if tests are enabled
  if(REXGLUE_BUILD_TESTS)
-@@ -286,7 +296,7 @@ message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
+@@ -286,7 +300,7 @@ message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
  message(STATUS "===========================================")
  
  # SDK install/export rules (skipped when consumed as a subdirectory)
@@ -191,6 +206,42 @@ index d876846..70b92ff 100644
  template <class, class>
  struct clock_time_conversion {};
  
+diff --git a/include/rex/graphics/graphics_system.h b/include/rex/graphics/graphics_system.h
+index ac6b056..da40eb7 100644
+--- a/include/rex/graphics/graphics_system.h
++++ b/include/rex/graphics/graphics_system.h
+@@ -64,6 +64,7 @@ class GraphicsSystem : public system::IGraphicsSystem {
+   bool has_presentation() const override { return presenter_ != nullptr; }
+   void Shutdown() override;
+ 
++  void SetTextureLoadHook(system::TextureLoadHook hook) override;
+   // May be called from any thread any number of times, even during recovery
+   // from a device loss.
+   void OnHostGpuLossFromAnyThread(bool is_responsible);
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+index d26cd4f..6a2f595 100644
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -21,6 +21,7 @@
+ #include <rex/assert.h>
+ #include <rex/graphics/pipeline/texture/util.h>
+ #include <rex/graphics/register_file.h>
++#include <rex/system/interfaces/graphics.h>
+ #include <rex/graphics/shared_memory.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/hash.h>
+@@ -53,6 +54,11 @@ namespace rex::graphics {
+ // TODO(Triang3l): Attach the largest LOD to existing textures with a valid
+ // mip_address but no base ever used yet (no base_address) to save memory
+ // because textures are streamed this way anyway.
++// Installed through IGraphicsSystem::SetTextureLoadHook (rex/system/interfaces/graphics.h).
++using system::TextureLoadHook;
++using system::TextureLoadHookInfo;
++void SetTextureLoadHook(TextureLoadHook hook);
++
+ class TextureCache {
+  public:
+   // Hard limit, originating from the half-pixel offset filling hack in the
 diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
 index 4d85a2b..a520f3c 100644
 --- a/include/rex/graphics/shared_memory.h
@@ -475,6 +526,45 @@ index 85994c7..eec442c 100644
        auto result = detail::portable_float_from_chars(p, end, v.f32[i]);
  #else
        auto result = std::from_chars(p, end, v.f32[i], std::chars_format::general);
+diff --git a/include/rex/system/interfaces/graphics.h b/include/rex/system/interfaces/graphics.h
+index d54df86..e93687a 100644
+--- a/include/rex/system/interfaces/graphics.h
++++ b/include/rex/system/interfaces/graphics.h
+@@ -31,6 +31,23 @@ class KernelState;
+ 
+ namespace rex::system {
+ 
++// Called before the base level of a guest texture is uploaded to the GPU, so an embedding
++// application can replace its data in guest memory first (for example button icons). The data at
++// the physical address `guest_address` has the guest layout: tiled when `tiled` (see
++// texture_util::GetTiledOffset2D), big-endian. Called on the GPU command thread; may write the
++// `size` bytes there. Writes made later are seen by the normal memory watch and load the texture
++// again.
++struct TextureLoadHookInfo {
++  uint32_t guest_address;
++  uint32_t size;
++  uint32_t width;
++  uint32_t height;
++  uint32_t pitch_texels;  // row pitch of the base level, a multiple of 32
++  uint32_t format;  // xenos::TextureFormat
++  bool tiled;
++};
++using TextureLoadHook = void (*)(const TextureLoadHookInfo& info);
++
+ class IGraphicsSystem {
+  public:
+   virtual ~IGraphicsSystem() = default;
+@@ -79,6 +96,10 @@ class IGraphicsSystem {
+     (void)blocking;
+   }
+ 
++  // Installs a function called before each guest texture is uploaded (see TextureLoadHookInfo);
++  // nullptr removes it. Default: not supported.
++  virtual void SetTextureLoadHook(TextureLoadHook hook) { (void)hook; }
++
+   // One-shot convenience for callers that don't care about the split.
+   X_STATUS Setup(runtime::FunctionDispatcher* function_dispatcher, KernelState* kernel_state,
+                  ui::WindowedAppContext* app_context, bool with_presentation) {
 diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
 index 0c39a42..b2c8092 100644
 --- a/include/rex/system/xmemory.h
@@ -2289,6 +2379,74 @@ index 0d8f8af..07bc7db 100644
  add_library(rex::gpu-xenos ALIAS rexgpu-xenos)
  
  set_target_properties(rexgpu-xenos PROPERTIES
+diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
+index 8f2fcb0..920069e 100644
+--- a/src/graphics/graphics_system.cpp
++++ b/src/graphics/graphics_system.cpp
+@@ -22,6 +22,7 @@
+ #include <rex/cvar.h>
+ #include <rex/graphics/command_processor.h>
+ #include <rex/graphics/flags.h>
++#include <rex/graphics/pipeline/texture/cache.h>
+ #include <rex/kernel/xboxkrnl/video.h>
+ #include <rex/logging.h>
+ #include <rex/stream.h>
+@@ -178,6 +179,10 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
+   return X_STATUS_SUCCESS;
+ }
+ 
++void GraphicsSystem::SetTextureLoadHook(system::TextureLoadHook hook) {
++  graphics::SetTextureLoadHook(hook);
++}
++
+ void GraphicsSystem::Shutdown() {
+   if (command_processor_) {
+     command_processor_->Shutdown();
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 76f5600..3c6cf63 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
+ #include <utility>
+ 
+@@ -127,6 +128,13 @@ REXCVAR_DEFINE_BOOL(pre_mask_resolve_l2_block, true, "GPU",
+ 
+ namespace rex::graphics {
+ 
++namespace {
++std::atomic<TextureLoadHook> texture_load_hook{nullptr};
++}  // namespace
++
++void SetTextureLoadHook(TextureLoadHook hook) { texture_load_hook.store(hook); }
++
++
+ const TextureCache::LoadShaderInfo TextureCache::load_shader_info_[kLoadShaderCount] = {
+     // k8bpb
+     {3, 4, 1, 4},
+@@ -396,6 +404,18 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
+ 
+   TextureKey texture_key = texture.key();
+   if (base_outdated) {
++    if (TextureLoadHook hook = texture_load_hook.load();
++        hook && texture_key.dimension == xenos::DataDimension::k2DOrStacked && !texture_key.scaled_resolve) {
++      TextureLoadHookInfo info;
++      info.guest_address = texture_key.base_page << 12;
++      info.size = texture.GetGuestBaseSize();
++      info.width = texture_key.width_minus_1 + 1;
++      info.height = texture_key.height_minus_1 + 1;
++      info.pitch_texels = texture_key.pitch << 5;
++      info.format = uint32_t(texture_key.format);
++      info.tiled = texture_key.tiled != 0;
++      hook(info);
++    }
+     PendingSharedMemoryRange pending_range;
+     pending_range.start = texture_key.base_page << 12;
+     pending_range.length =
 diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
 index ec0df7c..49ebfc9 100644
 --- a/src/graphics/shared_memory.cpp

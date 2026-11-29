@@ -9,10 +9,14 @@
 #include <filesystem>
 #include <memory>
 
+#include "../../project/src/button_prompts.h"
+
 #include <rex/cvar.h>
 #include <rex/graphics/shared_memory.h>
 #include <rex/logging.h>
 #include <rex/rex_app.h>
+
+REXCVAR_DECLARE(std::string, button_prompts);
 
 namespace {
 
@@ -77,6 +81,14 @@ class TabletennisPs5App final : public rex::ReXApp {
                                         ec);
     REXLOG_INFO("Table Tennis (PS5): game data {}, user data {}", paths.game_data_root.string(),
                 paths.user_data_root.string());
+  }
+
+  void OnPostSetup() override {
+    // The console's controller is a DualSense: show its symbols unless told
+    // otherwise (--button_prompts=xbox). "auto" cannot detect anything here.
+    tabletennis::prompts::Init(runtime()->memory(), runtime()->graphics_system());
+    const std::string setting = REXCVAR_GET(button_prompts);
+    tabletennis::prompts::SetSetting(setting == "xbox" ? setting : "playstation");
   }
 
   void OnPreSetup(rex::RuntimeConfig& config) override {

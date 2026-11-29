@@ -60,6 +60,15 @@ target_include_directories(tabletennis_host PRIVATE
     $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
 rexglue_configure_target(tabletennis_host)
 
+# PlayStation button icons: the Windows project's implementation, built as it
+# is so that it follows upstream (new icon variants arrive with a merge). It
+# needs the runtime's texture-load hook (in sdk-patches/1000) and asks SDL for
+# the controller type, which src/shim answers with "no gamepads".
+target_sources(tabletennis_host PRIVATE "${TT_PROJECT_DIR}/src/button_prompts.cpp")
+set_source_files_properties("${TT_PROJECT_DIR}/src/button_prompts.cpp" PROPERTIES
+    COMPILE_DEFINITIONS TT_TEXTURE_LOAD_HOOK
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/shim")
+
 # Diagnostic builds only: catch writes to freed heap blocks (see the file).
 option(TT_PS5_HEAP_DEBUG "Quarantine freed heap blocks and report writes to them" OFF)
 if(TT_PS5_HEAP_DEBUG)
