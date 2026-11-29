@@ -14,6 +14,9 @@ UPSTREAM_URL=https://github.com/davidptrssvea/Table-Tennis-Rockstar-PC.git
 cd "$(git rev-parse --show-toplevel)"
 
 git remote get-url upstream >/dev/null 2>&1 || git remote add upstream "$UPSTREAM_URL"
+# The root README is the fork's own (.gitattributes: merge=ours); this makes
+# that attribute work, so upstream's README changes never conflict with it.
+git config merge.ours.driver true
 git fetch --tags upstream
 
 branch=$(git symbolic-ref --short HEAD)
@@ -62,6 +65,11 @@ else
 fi
 
 echo
+if ! git diff --quiet "$base" upstream/main -- README.md; then
+  echo "Upstream's README changed (ours is kept). To read what is new there:"
+  echo "  git diff $(git rev-parse --short "$base") upstream/main -- README.md"
+  echo
+fi
 if [ -n "$changed" ]; then
   echo "Merged. These changed upstream and the PS5 build depends on them:"
   echo "$changed"

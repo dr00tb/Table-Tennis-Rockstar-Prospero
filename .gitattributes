@@ -1,0 +1,4 @@
+# The root README is this fork's own (upstream's describes the Windows game
+# and changes with every release). Keep ours when merging upstream; needs
+# `git config merge.ours.driver true`, which ps5/tools/sync-upstream.sh sets.
+/README.md merge=ours

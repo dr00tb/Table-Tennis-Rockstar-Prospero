@@ -106,8 +106,9 @@ for example:
 
 The fork is laid out like other console forks of recompilation projects:
 `main` mirrors upstream's `main` and is never committed to, and the port lives
-on the `prospero` branch. Every PS5 file is under `ps5/` and no upstream file
-is edited, so merging upstream does not conflict.
+on the `prospero` branch. Every PS5 file is under `ps5/`. The only upstream
+file changed is the root `README.md`, which is this fork's own and is kept
+on merges (`.gitattributes`), so merging upstream does not conflict.
 
 ```sh
 ps5/tools/sync-upstream.sh --check   # what upstream has that this branch doesn't
