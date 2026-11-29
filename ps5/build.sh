@@ -99,5 +99,7 @@ PS5_TOOLING_ROOT=$tooling bash "$repo/ps5/tools/link-package.sh" "$repo/build/ps
 if ((game_data)); then
     stage "Extracting the game data"
     python3 -I "$repo/ps5/tools/extract_game.py" --iso "$iso"
+    stage "Creating the console menu from the disc's own"
+    python3 "$repo/ps5/tools/patch_menu_ps5.py" "$repo/dist/ps5/PPSA99911/game"
 fi
 echo "Done. Copy the folder under dist/ps5/ to /data/homebrew/ on the console (see ps5/README.md)."

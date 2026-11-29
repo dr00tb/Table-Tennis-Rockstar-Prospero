@@ -92,6 +92,20 @@ for example:
 --ps5_display_height=1080
 ```
 
+### Settings
+
+OPTIONS in the main menu and in the pause menu has a **PS5 OPTIONS** entry
+(the menu archive is patched from your disc's own by
+`tools/patch_menu_ps5.py`, which `build.sh` runs). Its choices are saved to
+`/data/tabletennis/settings.ini`; a flag in `rex_args.txt` wins over the file.
+
+| Setting | Choices | Notes |
+|---|---|---|
+| 3D resolution | 1280x720, 2560x1440, 3840x2160 | after a restart. Measured on a PS5: 1440p holds 60 FPS in a match; 4K runs at about 43 and plays in slow motion (the GPU is the limit) |
+| Anti-aliasing | off, FXAA, FXAA Extreme | after a restart |
+| Button icons | PlayStation, Xbox | at once |
+| Skip intro with any button | on, off | at once |
+
 ### Diagnostics
 
 | Option | What it gives |
@@ -139,15 +153,18 @@ outside its allowlist on this branch; that is expected.
   off, see `src/main.cpp`), which can hitch briefly the first time a scene or
   effect appears. With it on, a turquoise box covers the top of the picture
   as a match starts.
-- Only Training has been played. Other modes, saving, and long sessions are
-  untested.
+- 3840x2160 rendering is too slow on a PS5 (see Settings).
+- Little beyond Training and the start of a tournament has been played;
+  long sessions and languages other than English are untested.
 
 ## Not there yet
 
-- Most of the PC host's additions: settings menu, photo mode, achievements UI,
-  ultrawide, online play, updater. PlayStation button icons are in (the
-  Windows project's `project/src/button_prompts.cpp`, built unchanged;
-  `--button_prompts=xbox` shows the original ones). The console host has the
+- Most of the PC host's additions: photo mode, achievements UI, ultrawide,
+  online play, updater, the CAS and FSR output filters (they need AMD's
+  FidelityFX library). Ported: the offline main menu with QUIT GAME, the
+  intro skip, PlayStation button icons, and a settings page (below).
+- A frame rate choice. The game advances 1/60 s per frame, so any other rate
+  plays in fast or slow motion. The console host has the
   game's required edits (offline sign-in answers, tolerated null calls), the
   intro skip and 60 FPS pacing; `--intro_skip=false` and `--game_language=fr`
   (`de`, `es`, `it`) are available in `rex_args.txt`.

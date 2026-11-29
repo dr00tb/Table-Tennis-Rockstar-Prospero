@@ -6,14 +6,29 @@
 
 #include "generated/default/tabletennis_init.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <thread>
 
 #include "../../project/src/button_prompts.h"
+#include "../../project/src/offline_menu_device.h"
+#include "console_settings.h"
+#include "intro_skip.h"
+#include "pc_features.h"
 
 #include <rex/cvar.h>
+#include <rex/filesystem/vfs.h>
 #include <rex/graphics/shared_memory.h>
+#include <rex/input/input_system.h>
+#include <rex/system/kernel_state.h>
 #include <rex/logging.h>
+#include <rex/platform.h>
+#if REX_PLATFORM_PS5
+#include <rex/platform/ps5_sce.h>
+#endif
 #include <rex/rex_app.h>
 
 REXCVAR_DECLARE(std::string, button_prompts);
@@ -51,8 +66,10 @@ void ApplyGameFlags() {
   // gone with this setting). The price is a short hitch the first time a
   // pipeline is needed.
   rex::cvar::SetFlagByName("async_shader_compilation", "false");
+#if REX_PLATFORM_PS5  // a Linux test host loads the GPU code as a plugin
   rex::graphics::shared_memory_unwatch_block_log2 = 4;
   rex::graphics::shared_memory_watch_whole_block = true;
+#endif
 }
 
 struct EarlyInit {
@@ -81,6 +98,11 @@ class TabletennisPs5App final : public rex::ReXApp {
                                         ec);
     REXLOG_INFO("Table Tennis (PS5): game data {}, user data {}", paths.game_data_root.string(),
                 paths.user_data_root.string());
+    game_data_root_ = paths.game_data_root;
+    // The saved choices of the PS5 OPTIONS page, before the runtime reads its flags.
+    tabletennis::console_settings::Load(paths.user_data_root.empty()
+                                            ? std::filesystem::path(kUserDataRoot)
+                                            : paths.user_data_root);
   }
 
   void OnPostSetup() override {
@@ -89,6 +111,67 @@ class TabletennisPs5App final : public rex::ReXApp {
     tabletennis::prompts::Init(runtime()->memory(), runtime()->graphics_system());
     const std::string setting = REXCVAR_GET(button_prompts);
     tabletennis::prompts::SetSetting(setting == "xbox" ? setting : "playstation");
+
+    // The game reads the controller only after its startup movies; until
+    // then the intro skip asks the input system itself.
+    tabletennis::intro::SetStartupPadReader([this] {
+      auto* input = static_cast<rex::input::InputSystem*>(runtime()->input_system());
+      rex::input::X_INPUT_STATE state{};
+      if (!input || input->GetState(0, &state) != 0) return false;
+      return uint16_t(state.gamepad.buttons) != 0 || state.gamepad.left_trigger > 30 ||
+             state.gamepad.right_trigger > 30;
+    });
+    tabletennis::console_settings::SetOpenCallback([this] {
+      app_context().CallInUIThreadDeferred([this] {
+        if (imgui_drawer()) new tabletennis::console_settings::SettingsPage(imgui_drawer());
+      });
+    });
+    // QUIT GAME: end the UI loop; the entry point then returns to the home screen.
+    tabletennis::pc::SetQuitCallback([this] {
+      app_context().RequestDeferredQuit();
+      // An orderly shutdown waits for the game's threads, and they do not all
+      // end by themselves. Do not leave the player on a frozen menu: after a
+      // few seconds, close the title regardless.
+      std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        REXLOG_INFO("Table Tennis (PS5): shutdown did not finish; closing the title");
+        std::fflush(nullptr);
+#if REX_PLATFORM_PS5
+        sceSystemServiceLoadExec("exit", nullptr);
+#endif
+        std::_Exit(0);
+      }).detach();
+    });
+  }
+
+  void OnShutdown() override {
+    tabletennis::intro::SetStartupPadReader({});
+    tabletennis::console_settings::SetOpenCallback({});
+    tabletennis::pc::SetQuitCallback({});
+  }
+
+  // French, German, Spanish and Italian menus: the patched archive for the
+  // chosen language is in a folder of its own (ps5/tools/patch_menu_ps5.py)
+  // and is put in front of the disc's, as the Windows host does.
+  void OnPostLoadXexImage() override {
+    const std::string language = rex::cvar::GetFlagByName("game_language");
+    if (language.empty() || language == "en") return;
+    auto* vfs = runtime()->kernel_state()->file_system();
+    const auto folder = game_data_root_ / "assets" / "resource" / "flash" / language;
+    if (!vfs || !std::filesystem::exists(folder / "flash.rpf")) {
+      REXLOG_WARN("Table Tennis (PS5): no menu archive for language {}; using the English one", language);
+      return;
+    }
+    if (auto* root = vfs->ResolvePath("game:")) {
+      auto device = std::make_unique<OfflineMenuDevice>(folder, root->device());
+      if (device->Initialize() && vfs->RegisterDevice(std::move(device))) {
+        vfs->UnregisterSymbolicLink("game:");
+        vfs->UnregisterSymbolicLink("d:");
+        vfs->RegisterSymbolicLink("game:", "\\Device\\TabletennisOfflineMenu");
+        vfs->RegisterSymbolicLink("d:", "\\Device\\TabletennisOfflineMenu");
+        REXLOG_INFO("Table Tennis (PS5): menu archive for {} mounted from {}", language, folder.string());
+      }
+    }
   }
 
   void OnPreSetup(rex::RuntimeConfig& config) override {
@@ -97,6 +180,8 @@ class TabletennisPs5App final : public rex::ReXApp {
       config.gpu_plugin = "xenos";
     }
   }
+ private:
+  std::filesystem::path game_data_root_;
 };
 
 }  // namespace

@@ -49,7 +49,8 @@ endif()
 
 # Host application. A static library as far as CMake is concerned: the final
 # link needs the console's linker script and import conversion.
-add_library(tabletennis_host STATIC src/main.cpp src/game_hooks.cpp src/ps5_glue.cpp)
+add_library(tabletennis_host STATIC src/main.cpp src/game_hooks.cpp src/console_settings.cpp
+    src/ps5_glue.cpp)
 target_include_directories(tabletennis_host PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${TT_PROJECT_DIR}"

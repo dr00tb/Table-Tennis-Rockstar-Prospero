@@ -11,14 +11,19 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
+#include <functional>
+#include <mutex>
 #include <thread>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/graphics/shared_memory.h>
 #include <rex/memory/utils.h>
+#include <rex/platform.h>
 
 #include "../../project/src/game_language.h"
+#include "console_settings.h"
 #include "frame_pacer.h"
 #include "intro_skip.h"
 #include "pc_features.h"
@@ -44,6 +49,7 @@ extern "C" REX_FUNC(__imp__XamUserGetXUID);
 
 extern "C" void Tabletennis_VdSwap_Hook(PPCContext& ctx, uint8_t* base) {
   // Pacing happens earlier, at the start of the swap (pacing::BeforeSwap).
+  tabletennis::intro::PollStartupPad();
   __imp__VdSwap(ctx, base);
 }
 extern "C" void __imp__Tabletennis_VdSwap_Hook(PPCContext& ctx, uint8_t* base) {
@@ -126,7 +132,12 @@ void BeforeSwap() {
       const double seconds = std::chrono::duration<double>(now - window_start).count();
       uint64_t protects = 0;
       uint64_t faults = 0;
+      uint64_t protect_ns = 0;
+#if REX_PLATFORM_PS5  // the same sources also build as a Linux test host
       rex::memory::Ps5ConsumeProtectionStats(protects, faults);
+      protect_ns = rex::memory::Ps5ConsumeProtectionNanoseconds();
+#endif
+#if REX_PLATFORM_PS5
       // Starts from the first entry on the first switch; the window before
       // that ran with the host's own setting.
       static size_t setting = std::size_t(-1);
@@ -144,13 +155,14 @@ void BeforeSwap() {
         rex::graphics::shared_memory_unwatch_block_log2 = kSettings[setting].block_log2;
         rex::graphics::shared_memory_watch_whole_block = kSettings[setting].whole_block;
       }
+#endif
       REXLOG_INFO(
           "Frame stats: {:.1f} fps, work avg {:.1f} ms / worst {:.1f} ms, {} of {} frames late, "
           "{:.0f} protection changes ({:.2f} ms) and {:.0f} access faults per frame",
           frames / seconds, std::chrono::duration<double, std::milli>(work).count() / frames,
           std::chrono::duration<double, std::milli>(worst_work).count(), late_frames, frames,
           double(protects) / frames,
-          double(rex::memory::Ps5ConsumeProtectionNanoseconds()) / 1e6 / frames,
+          double(protect_ns) / 1e6 / frames,
           double(faults) / frames);
       window_start = now;
       frames = 0;
@@ -185,9 +197,58 @@ double VideoAspect(double original) { return original; }
 void FixUi(PPCContext&, uint8_t*, uint32_t, double) {}
 void EndUi(PPCContext&, uint8_t*) {}
 void Scissor(PPCContext&) {}
-// The menu has no "quit to desktop" entry here; the console's own menu closes
-// the title.
-void CheckQuit(PPCContext&, uint8_t*, uint32_t) {}
+namespace {
+std::mutex quit_mutex;
+std::function<void()> quit_callback;
+std::atomic<bool> quit_requested{false};
+}  // namespace
+
+void SetQuitCallback(std::function<void()> callback) {
+  std::lock_guard lock(quit_mutex);
+  quit_callback = std::move(callback);
+}
+
+void RequestQuit() {
+  if (quit_requested.exchange(true)) return;
+  REXLOG_INFO("Tabletennis: QUIT GAME chosen in the main menu");
+  std::function<void()> callback;
+  {
+    std::lock_guard lock(quit_mutex);
+    callback = quit_callback;
+  }
+  if (callback) callback();
+}
+
+// As the Windows host's (project/src/pc_features.cpp): the patched menu's
+// added last row leads to state 91, which the retail movie does not have.
+void CheckQuit(PPCContext& ctx, uint8_t* base, uint32_t movie) {
+  if (!movie || quit_requested.load()) return;
+  tabletennis::console_settings::PollFrontend(ctx, base, movie);
+  auto read = [&](uint32_t name) -> uint32_t {
+    PPCContext query = ctx;
+    query.r3.u64 = movie;
+    query.r4.u64 = name;
+    sub_823F9280(query, base);
+    return query.r3.u32 ? REX_LOAD_U32(query.r3.u32) : ~0u;
+  };
+  const auto current = read(0x82060730);  // "STATE_CURRENT"
+  if (current == 91) {
+    RequestQuit();
+    return;
+  }
+  if (current != 3 || read(0x8205DC90) == 4) return;  // "STATE_ACTION"
+  // "target_STATE_NEW" is not among the retail image's strings: put it in
+  // guest stack space of our own for the query.
+  PPCContext query = ctx;
+  query.r1.u32 -= 512;
+  REX_STORE_U32(query.r1.u32, ctx.r1.u32);
+  constexpr char name[] = "target_STATE_NEW";
+  std::memcpy(base + query.r1.u32 + 128, name, sizeof(name));
+  query.r3.u64 = movie;
+  query.r4.u64 = query.r1.u32 + 128;
+  sub_823F9280(query, base);
+  if (query.r3.u32 && REX_LOAD_U32(query.r3.u32) == 91) RequestQuit();
+}
 
 }  // namespace tabletennis::pc
 
@@ -220,7 +281,25 @@ void Request() {
   }
 }
 
+std::mutex pad_reader_mutex;
+std::function<bool()> pad_reader;
+
 }  // namespace
+
+void SetStartupPadReader(std::function<bool()> reader) {
+  std::lock_guard lock(pad_reader_mutex);
+  pad_reader = std::move(reader);
+}
+
+void PollStartupPad() {
+  if (phase.load() != Phase::Watching) return;
+  std::function<bool()> reader;
+  {
+    std::lock_guard lock(pad_reader_mutex);
+    reader = pad_reader;
+  }
+  if (reader && reader()) Request();
+}
 
 bool SkipMovies() {
   return phase.load() == Phase::Skipping && !frontend_started.load();
@@ -296,6 +375,17 @@ bool AdvanceFrontendMovie(PPCContext& ctx, uint8_t* base) {
 
 void FilterInput(PPCContext& ctx, uint8_t* base, uint32_t user, uint32_t state) {
   if (user >= 4 || !state || ctx.r3.u32 != 0) return;
+  if (MainMenuReached()) {
+    // PS5 OPTIONS takes the controller while it is open.
+    console_settings::PadSample pad{REX_LOAD_U16(state + 4), REX_LOAD_U8(state + 6),
+                                    REX_LOAD_U8(state + 7), int16_t(REX_LOAD_U16(state + 8)),
+                                    int16_t(REX_LOAD_U16(state + 10))};
+    if (console_settings::FilterInput(user, pad)) {
+      REX_STORE_U32(state + 4, 0);
+      REX_STORE_U32(state + 8, 0);
+      REX_STORE_U32(state + 12, 0);
+    }
+  }
   const uint16_t buttons = REX_LOAD_U16(state + 4);
   const bool pressed = buttons || REX_LOAD_U8(state + 6) > 30 || REX_LOAD_U8(state + 7) > 30;
   if (phase.load() == Phase::Watching && pressed) {
