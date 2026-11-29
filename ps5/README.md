@@ -134,8 +134,10 @@ outside its allowlist on this branch; that is expected.
 
 ## Known problems
 
-- Just before a match starts, a turquoise box covers the top half of the
-  picture for a moment and fades out. Cause not found yet.
+- Pipelines are compiled when first needed (`async_shader_compilation` is
+  off, see `src/main.cpp`), which can hitch briefly the first time a scene or
+  effect appears. With it on, a turquoise box covers the top of the picture
+  as a match starts.
 - Only Training has been played. Other modes, saving, and long sessions are
   untested.
 

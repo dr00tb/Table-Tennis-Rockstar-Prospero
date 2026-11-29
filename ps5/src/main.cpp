@@ -39,6 +39,14 @@ void ApplyGameFlags() {
   // engine's defaults spent 11 ms of a 24 ms frame on 340 protection changes
   // (40 fps); a 1 MiB block watched again as a whole spends 4 ms on 125 and
   // holds 60. Smaller blocks fault more, larger ones re-upload more.
+  // Compile pipelines before the draw that needs them. With asynchronous
+  // compilation a draw whose pipeline is not ready yet is discarded, and this
+  // game has draws that happen once and that later frames build on: a match
+  // opened with a turquoise block over the top third of the picture that
+  // took a second to fade (reproduced in a Linux build of the same code, and
+  // gone with this setting). The price is a short hitch the first time a
+  // pipeline is needed.
+  rex::cvar::SetFlagByName("async_shader_compilation", "false");
   rex::graphics::shared_memory_unwatch_block_log2 = 4;
   rex::graphics::shared_memory_watch_whole_block = true;
 }
