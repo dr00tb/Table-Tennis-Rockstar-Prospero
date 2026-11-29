@@ -1,0 +1,35 @@
+# PlayStation 5 build: changes
+
+Versions of the PS5 port, newest first. The Windows project this is forked
+from has its own history in the root `CHANGELOG.md`.
+
+## 0.1.0
+
+First public version, based on the Windows project's v1.6.0 and ReXGlue SDK
+v0.10.0. Source only: the title is built on your machine from your own disc
+image (`ps5/build.sh`), and no game file is distributed.
+
+What works, on a PS5 with a homebrew launcher:
+
+- The game starts and plays with picture, sound and a DualSense (with
+  rumble). Matches run at 60 frames per second.
+- **PS5 OPTIONS** in the game's OPTIONS menu (main menu and pause menu): 3D
+  resolution (1280x720, 2560x1440, 3840x2160), anti-aliasing (FXAA),
+  button icons, intro skip. Saved between starts.
+- PlayStation button icons in menus, the HUD and the tutorials.
+- The offline main menu: no Xbox LIVE entry, and QUIT GAME returns to the
+  home screen.
+- Any controller button during the startup movies goes to the main menu.
+- Everything the title writes is under `/data/tabletennis`, with at most
+  three runtime logs kept.
+
+Known problems:
+
+- 3840x2160 rendering is too slow on a PS5: matches run at about 43 frames
+  per second and so play in slow motion. 2560x1440 runs at full speed.
+- A new scene or effect can hitch briefly the first time it appears, while
+  its graphics pipelines are compiled.
+- Offline only. Not ported from the Windows build: photo mode, achievements,
+  online play, the CAS and FSR output filters, ultrawide.
+- Little beyond Training and the start of a tournament has been played.
+  French, German, Spanish and Italian are built but untested.

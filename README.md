@@ -14,11 +14,19 @@ from your own Xbox 360 disc image, and the game data is extracted from it.
 
 ## Status
 
-It runs on a console with a homebrew launcher: picture, sound, controller,
-PlayStation button icons, and matches at 60 frames per second. Little beyond
-Training and the start of a tournament has been played so far. Known problems
-and what is not ported yet (the PC settings menu, photo mode, achievements,
-online play) are listed in [ps5/README.md](ps5/README.md).
+It runs on a PS5 with a homebrew launcher:
+
+- picture, sound and controller, with matches at 60 frames per second
+- a settings page in the game's OPTIONS menu: 3D resolution up to 2560x1440
+  at full speed, anti-aliasing, button icons
+- PlayStation button icons in menus and tutorials
+- the offline main menu (no Xbox LIVE entry) with QUIT GAME
+- any button skips the startup movies
+
+It is offline only, and it is early: little beyond Training and the start of
+a tournament has been played. Known problems and what is not ported from the
+Windows build (photo mode, achievements, online play, the CAS and FSR
+filters) are listed in [ps5/README.md](ps5/README.md).
 
 ## Build
 
