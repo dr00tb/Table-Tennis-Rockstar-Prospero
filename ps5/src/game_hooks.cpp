@@ -115,6 +115,12 @@ void BeforeSwap() {
     const auto frame_work = now - last_return;
     work += frame_work;
     worst_work = std::max<std::chrono::nanoseconds>(worst_work, frame_work);
+    if (frame_work > std::chrono::milliseconds(50)) {
+      // Its own line, for the time of day: a stall that comes at a fixed
+      // period points at a timer.
+      REXLOG_INFO("Frame stall: {:.1f} ms",
+                  std::chrono::duration<double, std::milli>(frame_work).count());
+    }
     ++frames;
     if (now - window_start >= std::chrono::seconds(5)) {
       const double seconds = std::chrono::duration<double>(now - window_start).count();

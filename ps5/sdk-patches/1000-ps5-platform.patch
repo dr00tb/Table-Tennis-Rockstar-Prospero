@@ -3466,10 +3466,10 @@ index 0000000..319f3ef
 +}  // namespace rex::ui
 diff --git a/src/ui/windowed_app_main_ps5.cpp b/src/ui/windowed_app_main_ps5.cpp
 new file mode 100644
-index 0000000..181f6ef
+index 0000000..87a3869
 --- /dev/null
 +++ b/src/ui/windowed_app_main_ps5.cpp
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,153 @@
 +/**
 + * ReXGlue runtime - PlayStation 5 entry point.
 + *
@@ -3518,15 +3518,29 @@ index 0000000..181f6ef
 +
 +void RedirectStdio() {
 +  mkdir(kLogDirectory, 0777);
++  // Both streams are buffered and flushed once a second from a thread of
++  // their own (StartStdioFlusher), so that a line printed from a thread that
++  // must not wait - the graphics driver prints statistics while it holds its
++  // submission lock - never waits for the file system.
 +  if (std::freopen(kStdioLog, "w", stdout)) {
-+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
++    std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
 +  }
 +  if (std::freopen(kStdioLog, "a", stderr)) {
-+    std::setvbuf(stderr, nullptr, _IONBF, 0);
++    std::setvbuf(stderr, nullptr, _IOFBF, 1 << 16);
 +  }
 +  // Relative paths (the runtime's default "logs" directory among them) must
 +  // not resolve inside the read-only package.
 +  (void)chdir(kLogDirectory);
++}
++
++void StartStdioFlusher() {
++  std::thread([] {
++    for (;;) {
++      std::this_thread::sleep_for(std::chrono::seconds(1));
++      std::fflush(stdout);
++      std::fflush(stderr);
++    }
++  }).detach();
 +}
 +
 +std::vector<std::string> ReadArgumentFile() {
@@ -3584,6 +3598,7 @@ index 0000000..181f6ef
 +
 +int main(int argc, char* argv[]) {
 +  RedirectStdio();
++  StartStdioFlusher();
 +  std::vector<std::string> arguments;
 +  arguments.emplace_back(argc > 0 && argv[0] ? argv[0] : "eboot.bin");
 +  for (std::string& argument : ReadArgumentFile()) {
