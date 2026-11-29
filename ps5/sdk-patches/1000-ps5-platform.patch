@@ -1,0 +1,3727 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9b3cdf5..04c5572 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -22,6 +22,9 @@ option(REXGLUE_BUILD_TESTS       "Build PPC instruction and unit tests" OFF)
+ option(REXGLUE_ENABLE_SANITIZERS "Enable UndefinedBehaviorSanitizer" OFF)
+ option(REXGLUE_ENABLE_FIDELITYFX "Enable optional AMD FidelityFX integration (experimental)" OFF)
+ option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" ON)
++if(PS5)
++    set(REXGLUE_ENABLE_TRACY OFF CACHE BOOL "" FORCE)
++endif()
+ option(REXGLUE_ENABLE_PERF_COUNTERS        "Enable lightweight perf counter registry and overlay" ON)
+ # Propagate profiling defines globally (compiled out in Release)
+ if(REXGLUE_ENABLE_TRACY)
+@@ -116,7 +119,7 @@ endfunction()
+ 
+ if(NOT WIN32)
+     # Use appropriate code model based on architecture
+-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64" AND NOT APPLE)
++    if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64" AND NOT APPLE AND NOT PS5)
+         # Large code model on Linux x86_64 for linking with very large recompiled executables (35MB+).
+         # macOS uses small: the ld64 linker on macOS 15+ rejects text relocations produced
+         # by -mcmodel=large, and macOS maps binaries in the low address space so ±2GB is sufficient.
+@@ -149,7 +152,11 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+     list(GET CMAKE_OSX_ARCHITECTURES 0 REX_TARGET_PROCESSOR)
+ endif()
+ 
+-if(WIN32)
++if(PS5)
++    # PlayStation 5 homebrew (FreeBSD-derived, x86_64-sie-ps5, static only).
++    set(REX_PLATFORM "ps5-amd64")
++    add_compile_definitions(REX_PLATFORM_PS5=1)
++elseif(WIN32)
+     if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
+         set(REX_PLATFORM "win-amd64")
+     elseif(REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
+@@ -259,8 +266,11 @@ add_subdirectory(src/audio)
+ add_subdirectory(src/graphics)
+ add_subdirectory(src/system)
+ add_subdirectory(src/kernel)
+-add_subdirectory(src/codegen)
+-add_subdirectory(src/rexglue)
++if(NOT PS5)
++    # Host-only tooling (the recompiler runs on the build machine).
++    add_subdirectory(src/codegen)
++    add_subdirectory(src/rexglue)
++endif()
+ 
+ # Add tests subdirectory if tests are enabled
+ if(REXGLUE_BUILD_TESTS)
+@@ -286,7 +296,7 @@ message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
+ message(STATUS "===========================================")
+ 
+ # SDK install/export rules (skipped when consumed as a subdirectory)
+-if(PROJECT_IS_TOP_LEVEL)
++if(PROJECT_IS_TOP_LEVEL AND NOT PS5)
+     include(cmake/rexglue_devenv.cmake)
+     include(cmake/rexglue_install.cmake)
+ else()
+diff --git a/cmake/rexglue_helpers.cmake b/cmake/rexglue_helpers.cmake
+index 41e6dce..3ea964e 100644
+--- a/cmake/rexglue_helpers.cmake
++++ b/cmake/rexglue_helpers.cmake
+@@ -45,7 +45,9 @@ endfunction()
+ # runtime DLL staging is the host's job (see rexglue_configure_target).
+ #==========================================================
+ function(rexglue_apply_target_settings target_name)
+-    if(UNIX AND NOT APPLE)
++    if(PS5)
++        # Default (small, PIC) code model: the title is linked as one PIE.
++    elseif(UNIX AND NOT APPLE)
+         # Large executable support
+         if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+             target_link_options(${target_name} PRIVATE -Wl,--no-relax)
+@@ -77,9 +79,15 @@ endfunction()
+ function(rexglue_configure_target target_name)
+     cmake_parse_arguments(ARG "" "" "GPU_PLUGINS" ${ARGN})
+ 
+-    target_sources(${target_name} PRIVATE
+-        ${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp
+-        ${REXGLUE_SHARE_DIR}/rex_app.cpp)
++    if(PS5)
++        target_sources(${target_name} PRIVATE
++            ${REXGLUE_SHARE_DIR}/windowed_app_main_ps5.cpp
++            ${REXGLUE_SHARE_DIR}/rex_app.cpp)
++    else()
++        target_sources(${target_name} PRIVATE
++            ${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp
++            ${REXGLUE_SHARE_DIR}/rex_app.cpp)
++    endif()
+ 
+     target_compile_definitions(${target_name} PRIVATE
+         REXGLUE_BUILD_CONFIG="$<CONFIG>")
+diff --git a/include/rex/audio/ps5/ps5_audio_driver.h b/include/rex/audio/ps5/ps5_audio_driver.h
+new file mode 100644
+index 0000000..96cb44f
+--- /dev/null
++++ b/include/rex/audio/ps5/ps5_audio_driver.h
+@@ -0,0 +1,45 @@
++/**
++ * ReXGlue runtime - PlayStation 5 audio output (sceAudioOut).
++ */
++
++#pragma once
++
++#include <atomic>
++#include <mutex>
++#include <queue>
++#include <stack>
++#include <thread>
++
++#include <rex/audio/audio_driver.h>
++#include <rex/thread.h>
++
++namespace rex::audio::ps5 {
++
++class PS5AudioDriver : public AudioDriver {
++ public:
++  PS5AudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore);
++  ~PS5AudioDriver() override;
++
++  bool Initialize();
++  void SubmitFrame(uint32_t frame_ptr) override;
++  void Shutdown();
++
++ private:
++  void OutputThread();
++
++  rex::thread::Semaphore* semaphore_ = nullptr;
++
++  int32_t port_ = -1;
++  std::thread output_thread_;
++  std::atomic<bool> running_{false};
++
++  static constexpr uint32_t frame_frequency_ = 48000;
++  static constexpr uint32_t frame_channels_ = 6;
++  static constexpr uint32_t channel_samples_ = 256;
++  static constexpr uint32_t frame_samples_ = frame_channels_ * channel_samples_;
++  std::queue<float*> frames_queued_ = {};
++  std::stack<float*> frames_unused_ = {};
++  std::mutex frames_mutex_ = {};
++};
++
++}  // namespace rex::audio::ps5
+diff --git a/include/rex/audio/ps5/ps5_audio_system.h b/include/rex/audio/ps5/ps5_audio_system.h
+new file mode 100644
+index 0000000..ccce29b
+--- /dev/null
++++ b/include/rex/audio/ps5/ps5_audio_system.h
+@@ -0,0 +1,28 @@
++/**
++ * ReXGlue runtime - PlayStation 5 audio system.
++ */
++
++#pragma once
++
++#include <rex/audio/audio_system.h>
++
++namespace rex::audio::ps5 {
++
++class PS5AudioSystem : public AudioSystem {
++ public:
++  explicit PS5AudioSystem(runtime::FunctionDispatcher* function_dispatcher);
++  ~PS5AudioSystem() override;
++
++  static bool IsAvailable() { return true; }
++
++  static std::unique_ptr<AudioSystem> Create(runtime::FunctionDispatcher* function_dispatcher);
++
++  X_STATUS CreateDriver(size_t index, rex::thread::Semaphore* semaphore,
++                        AudioDriver** out_driver) override;
++  void DestroyDriver(AudioDriver* driver) override;
++
++ protected:
++  void Initialize() override;
++};
++
++}  // namespace rex::audio::ps5
+diff --git a/include/rex/chrono/chrono.h b/include/rex/chrono/chrono.h
+index d876846..70b92ff 100644
+--- a/include/rex/chrono/chrono.h
++++ b/include/rex/chrono/chrono.h
+@@ -116,8 +116,8 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
+ 
+ namespace std::chrono {
+ 
+-#ifdef __APPLE__
+-// Apple libc++ does not expose clock_time_conversion or clock_cast.
++#if defined(__APPLE__) || defined(__PROSPERO__)
++// Apple libc++ and the PS5 SDK's libc++ 18 do not expose clock_time_conversion or clock_cast.
+ template <class, class>
+ struct clock_time_conversion {};
+ 
+diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
+index 4d85a2b..a520f3c 100644
+--- a/include/rex/graphics/shared_memory.h
++++ b/include/rex/graphics/shared_memory.h
+@@ -10,6 +10,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <mutex>
+ #include <utility>
+@@ -23,6 +24,14 @@ namespace rex::graphics {
+ // Manages memory for unconverted textures, resolve targets, vertex and index
+ // buffers that can be accessed from shaders with Xenon physical addresses, with
+ // system page size granularity.
++// Write-watch tuning, adjustable while running (the best values depend on what
++// a protection change and a write fault cost on the host).
++// A write fault stops watching the block of 2^n pages around it, n = 0..6.
++extern std::atomic<uint32_t> shared_memory_unwatch_block_log2;
++// After an upload, watch the whole such block again in one protection change
++// instead of only the uploaded pages.
++extern std::atomic<bool> shared_memory_watch_whole_block;
++
+ class SharedMemory {
+  public:
+   static constexpr uint32_t kBufferSizeLog2 = 29;
+diff --git a/include/rex/input/ps5/ps5_input_driver.h b/include/rex/input/ps5/ps5_input_driver.h
+new file mode 100644
+index 0000000..3b37e1f
+--- /dev/null
++++ b/include/rex/input/ps5/ps5_input_driver.h
+@@ -0,0 +1,47 @@
++/**
++ * ReXGlue runtime - PlayStation 5 controller input (scePad).
++ */
++
++#pragma once
++
++#include <mutex>
++
++#include <rex/input/input_driver.h>
++
++namespace rex::input::ps5 {
++
++class PS5InputDriver final : public InputDriver {
++ public:
++  explicit PS5InputDriver(rex::ui::Window* window, size_t window_z_order);
++  ~PS5InputDriver() override;
++
++  X_STATUS Setup() override;
++
++  void EnumerateDevices(std::vector<DeviceInfo>& out) override;
++  X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
++  X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
++                                 X_INPUT_CAPABILITIES* out_caps) override;
++  X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) override;
++  X_RESULT GetDeviceKeystroke(DeviceId id, uint32_t flags,
++                              X_INPUT_KEYSTROKE* out_keystroke) override;
++
++ private:
++  // Opens the pad of the user who started the title; retried while it fails
++  // so a controller connected later is picked up.
++  bool EnsurePadOpen();
++
++  std::mutex mutex_;
++  int32_t pad_handle_ = -1;
++  bool vibration_mode_set_ = false;
++  bool open_failure_logged_ = false;
++  bool first_read_logged_ = false;
++  bool profile_chord_held_ = false;
++  bool first_button_logged_ = false;
++  uint32_t packet_number_ = 0;
++  uint16_t last_buttons_ = 0;
++  uint8_t last_left_trigger_ = 0;
++  uint8_t last_right_trigger_ = 0;
++  int16_t last_thumbs_[4] = {};
++};
++
++}  // namespace rex::input::ps5
+diff --git a/include/rex/memory/utils.h b/include/rex/memory/utils.h
+index 8ccb52c..d72e9a8 100644
+--- a/include/rex/memory/utils.h
++++ b/include/rex/memory/utils.h
+@@ -139,6 +139,16 @@ void AlignedFree(T* ptr) {
+ #endif
+ }
+ 
++#if REX_PLATFORM_PS5
++// Diagnostics: how many protection changes and handled access faults there
++// have been since the last call. Both are costly on the console (tens of
++// microseconds each), and the GPU emulation's write watches are built on them.
++void Ps5ConsumeProtectionStats(uint64_t& protect_calls, uint64_t& fault_count);
++void Ps5NoteAccessFault();
++// Time spent inside the protection system call since the last call.
++uint64_t Ps5ConsumeProtectionNanoseconds();
++#endif
++
+ // Opaque file mapping handle.
+ // On Windows this holds a HANDLE (void*), on POSIX a file descriptor (int).
+ // We use intptr_t to hold either without platform guards.
+diff --git a/include/rex/platform.h b/include/rex/platform.h
+index e90418d..185a09f 100644
+--- a/include/rex/platform.h
++++ b/include/rex/platform.h
+@@ -28,7 +28,12 @@
+ #include <TargetConditionals.h>
+ #endif
+ 
+-#if defined(TARGET_OS_MAC) && TARGET_OS_MAC
++#if defined(__PROSPERO__)
++// PlayStation 5 homebrew: FreeBSD-derived kernel and libc, libc++ 18,
++// 16 KiB pages. POSIX sources are shared; PS5 specifics are selected inside.
++#undef REX_PLATFORM_PS5
++#define REX_PLATFORM_PS5 1
++#elif defined(TARGET_OS_MAC) && TARGET_OS_MAC
+ #define REX_PLATFORM_MAC 1
+ #elif defined(WIN32) || defined(_WIN32)
+ #define REX_PLATFORM_WIN32 1
+@@ -59,6 +64,9 @@
+ #ifndef REX_PLATFORM_LINUX
+ #define REX_PLATFORM_LINUX 0
+ #endif
++#ifndef REX_PLATFORM_PS5
++#define REX_PLATFORM_PS5 0
++#endif
+ 
+ #if defined(__clang__)
+ #define REX_COMPILER_CLANG 1
+diff --git a/include/rex/platform/dynlib.h b/include/rex/platform/dynlib.h
+index e3fc40d..ea94427 100644
+--- a/include/rex/platform/dynlib.h
++++ b/include/rex/platform/dynlib.h
+@@ -71,6 +71,13 @@ inline constexpr const char* kVulkanLoader = "libvulkan.1.dylib";
+ inline constexpr const char* kRenderDoc = "librenderdoc.dylib";
+ inline constexpr const char* kSpirvToolsSdkPath = "lib/libSPIRV-Tools-shared.dylib";
+ 
++#elif REX_PLATFORM_PS5
++
++// Nothing is loaded at run time on PS5: RADV is linked into the title.
++inline constexpr const char* kVulkanLoader = "";
++inline constexpr const char* kRenderDoc = "";
++inline constexpr const char* kSpirvToolsSdkPath = "";
++
+ #else
+ #error No library names provided for the target platform.
+ #endif
+diff --git a/include/rex/platform/ps5_sce.h b/include/rex/platform/ps5_sce.h
+new file mode 100644
+index 0000000..21c3b67
+--- /dev/null
++++ b/include/rex/platform/ps5_sce.h
+@@ -0,0 +1,91 @@
++/**
++ * ReXGlue runtime - declarations of the PlayStation 5 system-library entry
++ * points the runtime calls. The homebrew SDK ships import stubs for these
++ * libraries but no headers.
++ */
++
++#pragma once
++
++#include <cstdint>
++
++extern "C" {
++
++// libSceUserService
++int sceUserServiceInitialize(const void* params);
++int sceUserServiceGetInitialUser(int32_t* user_id);
++
++// libScePad
++int scePadInit(void);
++int scePadOpen(int32_t user_id, int32_t type, int32_t index, const void* param);
++int scePadGetHandle(int32_t user_id, int32_t type, int32_t index);
++int scePadReadState(int32_t handle, void* data);
++int scePadSetVibrationMode(int32_t handle, int32_t mode);
++int scePadSetVibration(int32_t handle, const void* param);
++
++// libSceAudioOut
++int32_t sceAudioOutInit(void);
++int32_t sceAudioOutOpen(int32_t user_id, int32_t type, int32_t index, uint32_t samples,
++                        uint32_t frequency, uint32_t format);
++int32_t sceAudioOutOutput(int32_t handle, const void* data);
++int32_t sceAudioOutClose(int32_t handle);
++
++// libSceSystemService
++int sceSystemServiceHideSplashScreen(void);
++int sceSystemServiceLoadExec(const char* path, char* const argv[]);
++
++}  // extern "C"
++
++namespace rex::platform::ps5 {
++
++// scePadReadState output.
++struct PadData {
++  uint32_t buttons;
++  uint8_t left_stick_x;
++  uint8_t left_stick_y;
++  uint8_t right_stick_x;
++  uint8_t right_stick_y;
++  uint8_t analog_l2;
++  uint8_t analog_r2;
++  uint16_t padding;
++  float orientation[4];
++  float acceleration[3];
++  float angular_velocity[3];
++  uint8_t touch_data[32];
++  uint8_t connected;
++  uint64_t timestamp;
++  uint8_t ext[64];
++};
++
++enum PadButton : uint32_t {
++  kPadL3 = 0x00000002,
++  kPadR3 = 0x00000004,
++  kPadOptions = 0x00000008,
++  kPadUp = 0x00000010,
++  kPadRight = 0x00000020,
++  kPadDown = 0x00000040,
++  kPadLeft = 0x00000080,
++  kPadL2 = 0x00000100,
++  kPadR2 = 0x00000200,
++  kPadL1 = 0x00000400,
++  kPadR1 = 0x00000800,
++  kPadTriangle = 0x00001000,
++  kPadCircle = 0x00002000,
++  kPadCross = 0x00004000,
++  kPadSquare = 0x00008000,
++  kPadTouchPad = 0x00100000,
++};
++
++struct PadVibrationParam {
++  uint8_t large_motor;
++  uint8_t small_motor;
++};
++
++constexpr int32_t kPadVibrationModeCompatible = 2;
++
++constexpr int32_t kAudioOutUserSystem = 0xFF;
++constexpr int32_t kAudioOutPortMain = 0;
++constexpr uint32_t kAudioOutFormatS16Stereo = 1;
++constexpr uint32_t kAudioOutFormatS16_8Ch = 2;
++constexpr uint32_t kAudioOutAlreadyInitialized = 0x8026000Eu;
++
++}  // namespace rex::platform::ps5
+diff --git a/include/rex/string/numeric.h b/include/rex/string/numeric.h
+index 85994c7..eec442c 100644
+--- a/include/rex/string/numeric.h
++++ b/include/rex/string/numeric.h
+@@ -26,7 +26,7 @@
+ #include <rex/string/utf8.h>
+ #include <rex/vec128.h>
+ 
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_PS5
+ #include <locale.h>
+ #endif
+ 
+@@ -114,7 +114,7 @@ inline T ifs(const std::string_view value, bool force_hex) {
+   return result;
+ }
+ 
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_PS5
+ template <typename T>
+ inline std::from_chars_result portable_float_from_chars(const char* first, const char* last,
+                                                         T& value) {
+@@ -189,7 +189,7 @@ inline T fpfs(const std::string_view value, bool force_hex) {
+     }
+     std::memcpy(&result, &pun, sizeof(PUN));
+   } else {
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_PS5
+     auto [p, error] = portable_float_from_chars(range.data(), range.data() + range.size(), result);
+ #else
+     auto [p, error] = std::from_chars(range.data(), range.data() + range.size(), result,
+@@ -316,7 +316,7 @@ inline vec128_t from_string<vec128_t>(const std::string_view value, bool force_h
+         assert_always();
+         return vec128_t();
+       }
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_PS5
+       auto result = detail::portable_float_from_chars(p, end, v.f32[i]);
+ #else
+       auto result = std::from_chars(p, end, v.f32[i], std::chars_format::general);
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+index 0c39a42..b2c8092 100644
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -36,10 +36,11 @@ namespace rex::memory::detail {
+ /// sets host_address_offset when allocation_granularity() > 0x1000:
+ ///   - Windows:        64KB granularity  -> offset
+ ///   - macOS arm64:    16KB granularity  -> offset
++///   - PlayStation 5:  64KB granularity  -> offset (direct-memory mapping unit)
+ ///   - macOS x86_64:    4KB granularity  -> no offset
+ ///   - Linux (any):     4KB granularity  -> no offset (mmap handles it natively)
+ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
+-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
++#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__)) || REX_PLATFORM_PS5
+   return (guest_addr >= 0xE0000000u) ? 0x1000u : 0u;
+ #else
+   return 0u;
+diff --git a/include/rex/system/xthread.h b/include/rex/system/xthread.h
+index a72911e..f432aa8 100644
+--- a/include/rex/system/xthread.h
++++ b/include/rex/system/xthread.h
+@@ -375,7 +375,7 @@ class XThread : public XObject {
+   uint32_t suspend_count();
+   X_STATUS Resume(uint32_t* out_suspend_count = nullptr);
+   X_STATUS Suspend(uint32_t* out_suspend_count = nullptr);
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
+   // Increment suspend count and block until another thread resumes us.
+   uint32_t SelfSuspend();
+ #endif
+@@ -427,7 +427,7 @@ class XThread : public XObject {
+ 
+   int32_t priority_ = 0;
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
+   std::mutex suspend_mutex_;
+   std::condition_variable suspend_cv_;
+ #endif
+diff --git a/include/rex/thread/fiber.h b/include/rex/thread/fiber.h
+index 352af67..d419d4c 100644
+--- a/include/rex/thread/fiber.h
++++ b/include/rex/thread/fiber.h
+@@ -14,7 +14,7 @@
+ #include <rex/platform.h>
+ #include <cstddef>
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
+ #if REX_PLATFORM_MAC && !defined(_XOPEN_SOURCE)
+ // Darwin hides the deprecated ucontext APIs unless _XOPEN_SOURCE is defined
+ // before including <ucontext.h>.
+@@ -56,8 +56,19 @@ struct Fiber {
+ #if REX_PLATFORM_WIN32
+   void* handle_ = nullptr;
+   bool is_thread_fiber_ = false;
+-#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
++#if REX_PLATFORM_PS5
++  // The console's getcontext() stores more than the SDK header's ucontext_t
++  // holds (seen on hardware: it wrote past a 928-byte context and into the
++  // heap behind this object). Give it room; the context is only ever handed
++  // to getcontext/makecontext/swapcontext by address.
++  union {
++    ucontext_t context_;
++    alignas(64) uint8_t context_storage_[8192] = {};
++  };
++#else
+   ucontext_t context_{};
++#endif
+   std::vector<uint8_t> stack_;
+   void (*entry_)(void*) = nullptr;
+   void* arg_ = nullptr;
+diff --git a/include/rex/thread/thread_dump_ps5.h b/include/rex/thread/thread_dump_ps5.h
+new file mode 100644
+index 0000000..8115b63
+--- /dev/null
++++ b/include/rex/thread/thread_dump_ps5.h
+@@ -0,0 +1,29 @@
++/**
++ * ReXGlue runtime - PlayStation 5 stall diagnostics.
++ *
++ * There is no debugger to attach to a title that hangs. This writes, for
++ * every runtime thread, where it is and the raw contents of its stack to
++ * files under /data/rexglue/threads, to be read on the build machine
++ * (ps5/tools/read_thread_dump.py in the game repository).
++ */
++
++#pragma once
++
++namespace rex::thread::ps5 {
++
++// Called by a runtime thread for itself when it starts and before it ends.
++void RegisterThreadForDump();
++void UnregisterThreadForDump();
++
++// Dumps every registered thread `seconds` after the call, and twice more at
++// the same interval. Does nothing for seconds <= 0.
++void StartThreadDumpWatchdog(int seconds);
++
++// Sampling profile, for "why is it slow": samples every registered thread
++// about 30 times a second for ten seconds into /data/rexglue/profile, one
++// file per thread. Returns at once; a request during a run is ignored.
++// Call StartProfilerService() once at startup for requests to be served.
++void StartProfilerService();
++void RequestProfile();
++
++}  // namespace rex::thread::ps5
+diff --git a/include/rex/ui/surface.h b/include/rex/ui/surface.h
+index a302000..f6d8865 100644
+--- a/include/rex/ui/surface.h
++++ b/include/rex/ui/surface.h
+@@ -36,6 +36,8 @@ class Surface {
+     kTypeIndex_Win32Hwnd,
+     // macOS — CAMetalLayer presented via MoltenVK (VK_EXT_metal_surface).
+     kTypeIndex_CAMetalLayer,
++    // PlayStation 5 - the display itself, through VK_KHR_display.
++    kTypeIndex_Ps5Display,
+   };
+   using TypeFlags = uint32_t;
+   enum : TypeFlags {
+@@ -44,6 +46,7 @@ class Surface {
+     kTypeFlag_XcbWindow = TypeFlags(1) << kTypeIndex_XcbWindow,
+     kTypeFlag_Win32Hwnd = TypeFlags(1) << kTypeIndex_Win32Hwnd,
+     kTypeFlag_CAMetalLayer = TypeFlags(1) << kTypeIndex_CAMetalLayer,
++    kTypeFlag_Ps5Display = TypeFlags(1) << kTypeIndex_Ps5Display,
+   };
+ 
+   Surface(const Surface& surface) = delete;
+diff --git a/include/rex/ui/surface_ps5.h b/include/rex/ui/surface_ps5.h
+new file mode 100644
+index 0000000..e69cd69
+--- /dev/null
++++ b/include/rex/ui/surface_ps5.h
+@@ -0,0 +1,37 @@
++/**
++ * ReXGlue runtime - PlayStation 5 presentation surface.
++ *
++ * The console has no window system: the title presents straight to the
++ * display through VK_KHR_display. The surface therefore carries no native
++ * handle, only the size the display mode is expected to have until the
++ * presenter has asked the driver.
++ */
++
++#pragma once
++
++#include <cstdint>
++
++#include <rex/ui/surface.h>
++
++namespace rex {
++namespace ui {
++
++class Ps5DisplaySurface final : public Surface {
++ public:
++  Ps5DisplaySurface(uint32_t width, uint32_t height) : width_(width), height_(height) {}
++  TypeIndex GetType() const override { return kTypeIndex_Ps5Display; }
++
++ protected:
++  bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override {
++    width_out = width_;
++    height_out = height_;
++    return true;
++  }
++
++ private:
++  uint32_t width_;
++  uint32_t height_;
++};
++
++}  // namespace ui
++}  // namespace rex
+diff --git a/include/rex/ui/vulkan/functions/instance_khr_display.inc b/include/rex/ui/vulkan/functions/instance_khr_display.inc
+new file mode 100644
+index 0000000..66e22c0
+--- /dev/null
++++ b/include/rex/ui/vulkan/functions/instance_khr_display.inc
+@@ -0,0 +1,5 @@
++// VK_KHR_display functions used by the PS5 presenter.
++XE_UI_VULKAN_FUNCTION(vkGetPhysicalDeviceDisplayPropertiesKHR)
++XE_UI_VULKAN_FUNCTION(vkGetPhysicalDeviceDisplayPlanePropertiesKHR)
++XE_UI_VULKAN_FUNCTION(vkGetDisplayModePropertiesKHR)
++XE_UI_VULKAN_FUNCTION(vkCreateDisplayPlaneSurfaceKHR)
+diff --git a/include/rex/ui/vulkan/instance.h b/include/rex/ui/vulkan/instance.h
+index 4edde2b..6d4ca64 100644
+--- a/include/rex/ui/vulkan/instance.h
++++ b/include/rex/ui/vulkan/instance.h
+@@ -74,6 +74,10 @@ class VulkanInstance {
+     // VK_EXT_metal_surface (#217)
+ #ifdef VK_USE_PLATFORM_METAL_EXT
+ #include <rex/ui/vulkan/functions/instance_ext_metal_surface.inc>
++#endif
++    // VK_KHR_display (#3)
++#if REX_PLATFORM_PS5
++#include <rex/ui/vulkan/functions/instance_khr_display.inc>
+ #endif
+     // VK_KHR_get_physical_device_properties2 (#60, promoted to 1.1)
+ #include <rex/ui/vulkan/functions/instance_1_1_khr_get_physical_device_properties2.inc>
+@@ -91,6 +95,9 @@ class VulkanInstance {
+   // supported (with the `ext_major_minor_` prefix rather than `ext_`).
+   struct Extensions {
+     bool ext_KHR_surface = false;  // #1
++#if REX_PLATFORM_PS5
++    bool ext_KHR_display = false;  // #3
++#endif
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+     bool ext_KHR_xcb_surface = false;  // #6
+ #endif
+diff --git a/include/rex/ui/window_ps5.h b/include/rex/ui/window_ps5.h
+new file mode 100644
+index 0000000..16836d2
+--- /dev/null
++++ b/include/rex/ui/window_ps5.h
+@@ -0,0 +1,40 @@
++/**
++ * ReXGlue runtime - the PlayStation 5 "window": the whole display.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <string_view>
++
++#include <rex/ui/window.h>
++#include <rex/ui/windowed_app_context_ps5.h>
++
++namespace rex::ui {
++
++class WindowPS5 final : public Window {
++ public:
++  WindowPS5(WindowedAppContext& app_context, const std::string_view title,
++            uint32_t desired_logical_width, uint32_t desired_logical_height);
++  ~WindowPS5() override;
++
++  // Called by PS5WindowedAppContext on the UI thread.
++  void HandlePaintEvent();
++
++ protected:
++  bool OpenImpl() override;
++  void RequestCloseImpl() override;
++
++  std::unique_ptr<Surface> CreateSurfaceImpl(Surface::TypeFlags allowed_types) override;
++  void RequestPaintImpl() override;
++
++ private:
++  PS5WindowedAppContext& ps5_app_context() const {
++    return static_cast<PS5WindowedAppContext&>(app_context());
++  }
++
++  bool open_ = false;
++};
++
++}  // namespace rex::ui
+diff --git a/include/rex/ui/windowed_app_context_ps5.h b/include/rex/ui/windowed_app_context_ps5.h
+new file mode 100644
+index 0000000..62a1535
+--- /dev/null
++++ b/include/rex/ui/windowed_app_context_ps5.h
+@@ -0,0 +1,44 @@
++/**
++ * ReXGlue runtime - PlayStation 5 UI loop.
++ *
++ * There is no window system to pump: the UI thread sleeps until another
++ * thread queues a function for it or the window asks to be painted.
++ */
++
++#pragma once
++
++#include <condition_variable>
++#include <mutex>
++
++#include <rex/ui/windowed_app_context.h>
++
++namespace rex::ui {
++
++class WindowPS5;
++
++class PS5WindowedAppContext final : public WindowedAppContext {
++ public:
++  PS5WindowedAppContext() = default;
++  ~PS5WindowedAppContext() override;
++
++  bool Initialize() { return true; }
++
++  void NotifyUILoopOfPendingFunctions() override;
++  void PlatformQuitFromUIThread() override;
++
++  int RunMainMessageLoop();
++
++  // The single window, for paint routing. UI thread only.
++  void SetWindow(WindowPS5* window) { window_ = window; }
++  // Callable from any thread.
++  void RequestPaint();
++
++ private:
++  std::mutex mutex_;
++  std::condition_variable wake_;
++  bool functions_pending_ = false;
++  bool paint_pending_ = false;
++  WindowPS5* window_ = nullptr;
++};
++
++}  // namespace rex::ui
+diff --git a/src/audio/CMakeLists.txt b/src/audio/CMakeLists.txt
+index d55f16a..1355b92 100644
+--- a/src/audio/CMakeLists.txt
++++ b/src/audio/CMakeLists.txt
+@@ -11,10 +11,16 @@ add_library(rexaudio OBJECT
+     xma_register_file.cpp
+     # NOP backend (always available)
+     nop/nop_audio_system.cpp
+-    # SDL backend
+-    sdl/sdl_audio_system.cpp
+-    sdl/sdl_audio_driver.cpp
+ )
++if(PS5)
++    target_sources(rexaudio PRIVATE
++        ps5/ps5_audio_system.cpp
++        ps5/ps5_audio_driver.cpp)
++else()
++    target_sources(rexaudio PRIVATE
++        sdl/sdl_audio_system.cpp
++        sdl/sdl_audio_driver.cpp)
++endif()
+ add_library(rex::audio ALIAS rexaudio)
+ 
+ rex_target_pch(rexaudio
+@@ -36,6 +42,9 @@ target_include_directories(rexaudio PUBLIC
+ )
+ 
+ target_link_libraries(rexaudio
+-    PUBLIC rexcore SDL3::SDL3
++    PUBLIC rexcore
+     PRIVATE libavcodec libavutil
+ )
++if(NOT PS5)
++    target_link_libraries(rexaudio PUBLIC SDL3::SDL3)
++endif()
+diff --git a/src/audio/ps5/ps5_audio_driver.cpp b/src/audio/ps5/ps5_audio_driver.cpp
+new file mode 100644
+index 0000000..2468dba
+--- /dev/null
++++ b/src/audio/ps5/ps5_audio_driver.cpp
+@@ -0,0 +1,138 @@
++/**
++ * ReXGlue runtime - PlayStation 5 audio output (sceAudioOut).
++ *
++ * The guest submits 256-sample, six-channel float frames. A dedicated thread
++ * folds each to stereo, converts it to 16-bit and hands it to the main output
++ * port. sceAudioOutOutput blocks until the previous grain has been taken, so
++ * the port paces the thread; when nothing is queued it plays silence to keep
++ * that clock running. The guest's semaphore is released once per consumed
++ * frame, which is what lets it submit the next one.
++ */
++
++#include <algorithm>
++#include <array>
++#include <cstring>
++
++#include <rex/assert.h>
++#include <rex/audio/conversion.h>
++#include <rex/audio/downmix.h>
++#include <rex/audio/flags.h>
++#include <rex/audio/ps5/ps5_audio_driver.h>
++#include <rex/cvar.h>
++#include <rex/logging.h>
++#include <rex/platform/ps5_sce.h>
++
++REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
++
++namespace rex::audio::ps5 {
++
++using namespace rex::platform::ps5;
++
++PS5AudioDriver::PS5AudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
++    : AudioDriver(memory), semaphore_(semaphore) {}
++
++PS5AudioDriver::~PS5AudioDriver() {
++  assert_true(frames_queued_.empty());
++  assert_true(frames_unused_.empty());
++}
++
++bool PS5AudioDriver::Initialize() {
++  int32_t init_result = sceAudioOutInit();
++  if (init_result != 0 && uint32_t(init_result) != kAudioOutAlreadyInitialized) {
++    REXAPU_ERROR("sceAudioOutInit failed: 0x{:08X}", uint32_t(init_result));
++    return false;
++  }
++  port_ = sceAudioOutOpen(kAudioOutUserSystem, kAudioOutPortMain, 0, channel_samples_,
++                          frame_frequency_, kAudioOutFormatS16Stereo);
++  if (port_ <= 0) {
++    REXAPU_ERROR("sceAudioOutOpen failed: 0x{:08X}", uint32_t(port_));
++    port_ = -1;
++    return false;
++  }
++  REXAPU_INFO("audio endpoint: sceAudioOut port {}, 2 ch, {} Hz, s16, {} samples per grain", port_,
++              frame_frequency_, channel_samples_);
++  running_.store(true, std::memory_order_release);
++  output_thread_ = std::thread([this] { OutputThread(); });
++  return true;
++}
++
++void PS5AudioDriver::SubmitFrame(uint32_t frame_ptr) {
++  const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
++  float* output_frame;
++  {
++    std::unique_lock<std::mutex> guard(frames_mutex_);
++    if (frames_unused_.empty()) {
++      output_frame = new float[frame_samples_];
++    } else {
++      output_frame = frames_unused_.top();
++      frames_unused_.pop();
++    }
++  }
++  std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
++  {
++    std::unique_lock<std::mutex> guard(frames_mutex_);
++    frames_queued_.push(output_frame);
++  }
++}
++
++void PS5AudioDriver::OutputThread() {
++  rex::thread::set_current_thread_name("PS5 Audio Output");
++  alignas(16) float stereo[channel_samples_ * 2];
++  alignas(16) int16_t pcm[channel_samples_ * 2];
++  while (running_.load(std::memory_order_acquire)) {
++    float* buffer = nullptr;
++    {
++      std::unique_lock<std::mutex> guard(frames_mutex_);
++      if (!frames_queued_.empty()) {
++        buffer = frames_queued_.front();
++        frames_queued_.pop();
++      }
++    }
++    if (buffer && !REXCVAR_GET(audio_mute)) {
++      // Snapshot once so one grain is never split across two mixes.
++      const StereoFold fold = GetStereoFold();
++      const float gain = GetOutputGain();
++      conversion::sequential_6_BE_to_interleaved_2_LE(stereo, buffer, channel_samples_, fold, gain);
++      for (uint32_t i = 0; i < channel_samples_ * 2; ++i) {
++        float sample = std::clamp(stereo[i], -1.0f, 1.0f);
++        pcm[i] = static_cast<int16_t>(sample * 32767.0f);
++      }
++    } else {
++      std::memset(pcm, 0, sizeof(pcm));
++    }
++    if (buffer) {
++      {
++        std::unique_lock<std::mutex> guard(frames_mutex_);
++        frames_unused_.push(buffer);
++      }
++      auto released = semaphore_->Release(1, nullptr);
++      assert_true(released);
++    }
++    // Blocks for one grain (5.33 ms) once the port's buffer is full.
++    if (sceAudioOutOutput(port_, pcm) < 0) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    }
++  }
++}
++
++void PS5AudioDriver::Shutdown() {
++  running_.store(false, std::memory_order_release);
++  if (output_thread_.joinable()) {
++    output_thread_.join();
++  }
++  if (port_ > 0) {
++    sceAudioOutClose(port_);
++    port_ = -1;
++  }
++  std::unique_lock<std::mutex> guard(frames_mutex_);
++  while (!frames_unused_.empty()) {
++    delete[] frames_unused_.top();
++    frames_unused_.pop();
++  }
++  while (!frames_queued_.empty()) {
++    delete[] frames_queued_.front();
++    frames_queued_.pop();
++  }
++}
++
++}  // namespace rex::audio::ps5
+diff --git a/src/audio/ps5/ps5_audio_system.cpp b/src/audio/ps5/ps5_audio_system.cpp
+new file mode 100644
+index 0000000..253e12d
+--- /dev/null
++++ b/src/audio/ps5/ps5_audio_system.cpp
+@@ -0,0 +1,45 @@
++/**
++ * ReXGlue runtime - PlayStation 5 audio system.
++ */
++
++#include <rex/assert.h>
++#include <rex/audio/ps5/ps5_audio_driver.h>
++#include <rex/audio/ps5/ps5_audio_system.h>
++
++namespace rex::audio::ps5 {
++
++std::unique_ptr<AudioSystem> PS5AudioSystem::Create(
++    runtime::FunctionDispatcher* function_dispatcher) {
++  return std::make_unique<PS5AudioSystem>(function_dispatcher);
++}
++
++PS5AudioSystem::PS5AudioSystem(runtime::FunctionDispatcher* function_dispatcher)
++    : AudioSystem(function_dispatcher) {}
++
++PS5AudioSystem::~PS5AudioSystem() {}
++
++void PS5AudioSystem::Initialize() {
++  AudioSystem::Initialize();
++}
++
++X_STATUS PS5AudioSystem::CreateDriver([[maybe_unused]] size_t index,
++                                      rex::thread::Semaphore* semaphore, AudioDriver** out_driver) {
++  assert_not_null(out_driver);
++  auto driver = new PS5AudioDriver(memory_, semaphore);
++  if (!driver->Initialize()) {
++    driver->Shutdown();
++    delete driver;
++    return X_STATUS_UNSUCCESSFUL;
++  }
++  *out_driver = driver;
++  return X_STATUS_SUCCESS;
++}
++
++void PS5AudioSystem::DestroyDriver(AudioDriver* driver) {
++  assert_not_null(driver);
++  auto ps5_driver = static_cast<PS5AudioDriver*>(driver);
++  ps5_driver->Shutdown();
++  delete ps5_driver;
++}
++
++}  // namespace rex::audio::ps5
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 1ddafd0..28c4908 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -24,8 +24,8 @@ add_library(rexcore OBJECT
+ )
+ add_library(rex::core ALIAS rexcore)
+ 
+-if(APPLE)
+-    # Apple's libc++ still gates std::jthread/std::stop_token behind the
++if(APPLE OR PS5)
++    # Apple's libc++ (and the PS5 SDK's libc++ 18) still gates std::jthread/std::stop_token behind the
+     # experimental-library feature flag. Only timer_queue.cpp uses them, and
+     # neither type crosses a header boundary.
+     set_source_files_properties(timer_queue.cpp PROPERTIES
+@@ -66,7 +66,7 @@ elseif(UNIX)
+         fiber_posix.cpp
+         mapped_memory_posix.cpp
+         math_gcc.cpp
+-        memory_posix.cpp
++        $<IF:$<BOOL:${PS5}>,memory_ps5.cpp,memory_posix.cpp>
+         platform/console_posix.cpp
+         platform/env_posix.cpp
+         seh_posix.cpp
+@@ -98,7 +98,11 @@ target_include_directories(rexcore PRIVATE
+     ${PROJECT_SOURCE_DIR}/thirdparty/cli11/include
+ )
+ 
+-if(APPLE)
++if(PS5)
++    target_sources(rexcore PRIVATE thread_dump_ps5.cpp)
++endif()
++
++if(APPLE OR PS5)
+     target_link_libraries(rexcore PRIVATE pthread)
+ elseif(UNIX)
+     target_link_libraries(rexcore PRIVATE pthread rt dl)
+diff --git a/src/core/atomic_posix.cpp b/src/core/atomic_posix.cpp
+index 378aa4b..c28a596 100644
+--- a/src/core/atomic_posix.cpp
++++ b/src/core/atomic_posix.cpp
+@@ -1,7 +1,7 @@
+ #include <rex/platform.h>
+ #include <rex/thread/atomic.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5, "This file is POSIX-only");
+ 
+ namespace rex::thread {
+ 
+diff --git a/src/core/clock_posix.cpp b/src/core/clock_posix.cpp
+index 00f2382..b6fc6bc 100644
+--- a/src/core/clock_posix.cpp
++++ b/src/core/clock_posix.cpp
+@@ -10,7 +10,7 @@
+ #include <rex/chrono/clock.h>
+ #include <rex/platform.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5, "This file is POSIX-only");
+ 
+ #include <sys/time.h>
+ 
+@@ -18,6 +18,10 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ #include <mach/mach_time.h>
+ #endif
+ 
++#if REX_PLATFORM_PS5 && !defined(CLOCK_MONOTONIC_RAW)
++#define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC
++#endif
++
+ namespace rex::chrono {
+ 
+ uint64_t Clock::host_tick_frequency_platform() {
+@@ -25,6 +29,11 @@ uint64_t Clock::host_tick_frequency_platform() {
+   mach_timebase_info_data_t info;
+   mach_timebase_info(&info);
+   return (uint64_t)((1000000000ull * (uint64_t)info.denom) / (uint64_t)info.numer);
++#elif REX_PLATFORM_PS5
++  // host_tick_count_platform() counts nanoseconds, so that is the frequency
++  // whatever resolution the kernel reports for the clock: deriving it from
++  // clock_getres() makes guest time run fast by that resolution in ns.
++  return 1000000000ull;
+ #else
+   timespec res;
+   int error = clock_getres(CLOCK_MONOTONIC_RAW, &res);
+diff --git a/src/core/dynlib_posix.cpp b/src/core/dynlib_posix.cpp
+index fcfd6c9..7ac7790 100644
+--- a/src/core/dynlib_posix.cpp
++++ b/src/core/dynlib_posix.cpp
+@@ -1,7 +1,7 @@
+ #include <rex/platform.h>
+ #include <rex/platform/dynlib.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5, "This file is POSIX-only");
+ 
+ #include <dlfcn.h>
+ 
+diff --git a/src/core/exception_handler_posix.cpp b/src/core/exception_handler_posix.cpp
+index d5e0d02..bae1316 100644
+--- a/src/core/exception_handler_posix.cpp
++++ b/src/core/exception_handler_posix.cpp
+@@ -17,7 +17,7 @@
+ 
+ #include <rex/exception_handler.h>
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
+ 
+ #include <signal.h>
+ 
+@@ -29,16 +29,75 @@
+ #include <rex/assert.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
++#include <rex/memory/utils.h>
+ #include <rex/platform.h>
+ 
+ #include <ucontext.h>
+ 
+ namespace rex::arch {
+ 
++#if REX_PLATFORM_PS5
++// The PS5 kernel hands signal handlers a FreeBSD amd64 mcontext (named
++// mc_* fields, FXSAVE image in mc_fpstate). Present it with the names the
++// Linux code below uses so both share one implementation.
++namespace ps5_mcontext {
++enum Reg {
++  REG_RIP, REG_EFL, REG_ERR, REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP,
++  REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
++};
++struct Gregs {
++  ::mcontext_t& mc;
++  __register_t& operator[](size_t reg) const {
++    switch (reg) {
++      case REG_RIP: return mc.mc_rip;
++      case REG_EFL: return mc.mc_rflags;
++      case REG_ERR: return mc.mc_err;
++      case REG_RAX: return mc.mc_rax;
++      case REG_RCX: return mc.mc_rcx;
++      case REG_RDX: return mc.mc_rdx;
++      case REG_RBX: return mc.mc_rbx;
++      case REG_RSP: return mc.mc_rsp;
++      case REG_RBP: return mc.mc_rbp;
++      case REG_RSI: return mc.mc_rsi;
++      case REG_RDI: return mc.mc_rdi;
++      case REG_R8: return mc.mc_r8;
++      case REG_R9: return mc.mc_r9;
++      case REG_R10: return mc.mc_r10;
++      case REG_R11: return mc.mc_r11;
++      case REG_R12: return mc.mc_r12;
++      case REG_R13: return mc.mc_r13;
++      case REG_R14: return mc.mc_r14;
++      default: return mc.mc_r15;
++    }
++  }
++};
++// FXSAVE area: XMM0 starts at byte 160.
++struct FpRegs {
++  uint8_t header_and_x87[160];
++  vec128_t _xmm[16];
++};
++struct View {
++  Gregs gregs;
++  FpRegs* fpregs;
++  explicit View(::mcontext_t& mc)
++      : gregs{mc}, fpregs(reinterpret_cast<FpRegs*>(mc.mc_fpstate)) {}
++};
++}  // namespace ps5_mcontext
++using namespace ps5_mcontext;
++using greg_t = __register_t;
++#endif  // REX_PLATFORM_PS5
++
+ bool signal_handlers_installed_ = false;
+ struct sigaction original_sigill_handler_;
+ struct sigaction original_sigsegv_handler_;
+-#if REX_PLATFORM_MAC
++// Darwin and the PS5's FreeBSD-derived kernel report a write to a
++// read-protected page as SIGBUS where Linux raises SIGSEGV.
++#if REX_PLATFORM_MAC || REX_PLATFORM_PS5
++#define REX_SIGBUS_IS_ACCESS_VIOLATION 1
++#else
++#define REX_SIGBUS_IS_ACCESS_VIOLATION 0
++#endif
++#if REX_SIGBUS_IS_ACCESS_VIOLATION
+ struct sigaction original_sigbus_handler_;
+ #endif
+ 
+@@ -56,6 +115,8 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+ #if REX_PLATFORM_MAC
+   // Darwin's mcontext_t is already a pointer (__darwin_mcontext64*); copy it.
+   mcontext_t mcontext = reinterpret_cast<ucontext_t*>(signal_context)->uc_mcontext;
++#elif REX_PLATFORM_PS5
++  ps5_mcontext::View mcontext(reinterpret_cast<ucontext_t*>(signal_context)->uc_mcontext);
+ #else
+   // Linux's mcontext_t is a large struct; bind by reference to avoid copying it
+   // inside the signal handler.
+@@ -173,7 +234,7 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+       // On macOS, SIGBUS (KERN_PROTECTION_FAILURE) is raised for writes to
+       // read-protected pages — the same scenario that raises SIGSEGV on Linux.
+       // Fall through to treat it as an access violation.
+-#if !REX_PLATFORM_MAC
++#if !REX_SIGBUS_IS_ACCESS_VIOLATION
+       // On non-Mac POSIX, SIGBUS is a bus error (misaligned access), not a
+       // protection fault — don't handle it here.
+       assert_unhandled_case(signal_number);
+@@ -181,6 +242,9 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+ #endif
+       [[fallthrough]];
+     case SIGSEGV: {
++#if REX_PLATFORM_PS5
++      rex::memory::Ps5NoteAccessFault();
++#endif
+       Exception::AccessViolationOperation access_violation_operation;
+ #if REX_ARCH_AMD64
+       // x86_pf_error_code::X86_PF_WRITE
+@@ -461,7 +525,7 @@ void ExceptionHandler::Install(Handler fn, void* data) {
+     if (sigaction(SIGSEGV, &signal_handler, &original_sigsegv_handler_) != 0) {
+       assert_always("Failed to install new SIGSEGV handler");
+     }
+-#if REX_PLATFORM_MAC
++#if REX_SIGBUS_IS_ACCESS_VIOLATION
+     if (sigaction(SIGBUS, &signal_handler, &original_sigbus_handler_) != 0) {
+       assert_always("Failed to install new SIGBUS handler");
+     }
+@@ -506,7 +570,7 @@ void ExceptionHandler::Uninstall(Handler fn, void* data) {
+       if (sigaction(SIGSEGV, &original_sigsegv_handler_, NULL) != 0) {
+         assert_always("Failed to restore original SIGSEGV handler");
+       }
+-#if REX_PLATFORM_MAC
++#if REX_SIGBUS_IS_ACCESS_VIOLATION
+       if (sigaction(SIGBUS, &original_sigbus_handler_, NULL) != 0) {
+         assert_always("Failed to restore original SIGBUS handler");
+       }
+diff --git a/src/core/fiber_posix.cpp b/src/core/fiber_posix.cpp
+index 4fe1ca6..175114b 100644
+--- a/src/core/fiber_posix.cpp
++++ b/src/core/fiber_posix.cpp
+@@ -17,7 +17,7 @@
+ #endif
+ 
+ #include <rex/platform.h>
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
+ 
+ #include <rex/thread/fiber.h>
+ 
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index ef5bdf4..f7fa444 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -37,7 +37,7 @@
+ 
+ // macOS off_t is 64-bit with no *64 large-file variants; Linux keeps the
+ // explicit *64 forms for legacy 32-bit off_t distributions.
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || REX_PLATFORM_PS5
+ using rex_off64_t = off_t;
+ #define rex_fseeko64 fseeko
+ #define rex_ftello64 ftello
+@@ -70,7 +70,10 @@ std::filesystem::path to_path(const std::u16string_view source) {
+ namespace filesystem {
+ 
+ std::filesystem::path GetExecutablePath() {
+-#if defined(__APPLE__)
++#if REX_PLATFORM_PS5
++  // A title's package is always mounted at /app0 in its sandbox.
++  return "/app0/eboot.bin";
++#elif defined(__APPLE__)
+   // Darwin has no /proc; query the executable path via the dyld API. The first
+   // call reports the required buffer size.
+   uint32_t executable_path_size = 0;
+@@ -104,6 +107,10 @@ std::filesystem::path GetExecutableFolder() {
+ }
+ 
+ std::filesystem::path GetUserFolder() {
++#if REX_PLATFORM_PS5
++  // /app0 is read-only; /data is the writable area homebrew titles share.
++  return "/data";
++#endif
+   // get preferred data home
+   if (auto xdg = rex::platform::env::get("XDG_DATA_HOME")) {
+     return std::filesystem::path(*xdg);
+diff --git a/src/core/mapped_memory_posix.cpp b/src/core/mapped_memory_posix.cpp
+index 8ee8e34..74bdb2c 100644
+--- a/src/core/mapped_memory_posix.cpp
++++ b/src/core/mapped_memory_posix.cpp
+@@ -23,7 +23,7 @@
+ // macOS off_t is 64-bit and provides no *64 large-file variants; the base
+ // names already are the large-file interfaces. Linux still ships legacy 32-bit
+ // off_t on some distributions, so keep the explicit *64 forms there.
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || REX_PLATFORM_PS5
+ using rex_stat64_t = struct stat;
+ using rex_off64_t = off_t;
+ #define rex_fstat64 fstat
+diff --git a/src/core/memory_ps5.cpp b/src/core/memory_ps5.cpp
+new file mode 100644
+index 0000000..320f611
+--- /dev/null
++++ b/src/core/memory_ps5.cpp
+@@ -0,0 +1,390 @@
++/**
++ * ReXGlue runtime - host memory for PlayStation 5.
++ *
++ * Guest memory needs one backing object mapped at several addresses (the
++ * physical-memory mirrors). POSIX shared memory on the console is charged to
++ * the title's small flexible-memory budget, so the backing object is a
++ * direct-memory allocation instead (ps5platform/shm.h), mapped into a reserved
++ * virtual range. Small anonymous allocations still come from mmap.
++ *
++ * The kernel offers no way to read a page's protection back (no /proc), and
++ * the MMIO fault path asks for it from inside a signal handler, so this file
++ * keeps its own record of the protection it last set on every page it handed
++ * out. The record is lock-free to read.
++ */
++
++#include <atomic>
++#include <cerrno>
++#include <ctime>
++#include <cstring>
++#include <mutex>
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <ps5platform/shm.h>
++
++#include <rex/assert.h>
++#include <rex/logging.h>
++#include <rex/math.h>
++#include <rex/memory/utils.h>
++#include <rex/platform.h>
++
++static_assert(REX_PLATFORM_PS5, "This file is PS5-only");
++
++namespace rex {
++namespace memory {
++
++namespace {
++
++// The unit the runtime protects memory in. The console's real page is 16 KiB,
++// but a protection change costs about the same for one page as for a
++// megabyte (roughly 26 us), and a write fault about 57 us. The GPU emulation
++// watches guest memory for writes with exactly those two operations: at
++// 16 KiB a match spent some 15 ms of every frame on them (measured: 465
++// changes and 50 faults per frame, 40 fps). A coarser unit means one fault
++// opens more memory and fewer ranges are re-armed. 64 KiB is also the
++// direct-memory mapping unit, so every range the runtime maps is a multiple.
++constexpr size_t kPageSize = 65536;
++constexpr size_t kPageShift = 16;
++// Direct memory is allocated and mapped in 64 KiB units.
++constexpr size_t kAllocationGranularity = 65536;
++
++int ToProt(PageAccess access) {
++  switch (access) {
++    case PageAccess::kNoAccess:
++      return PROT_NONE;
++    case PageAccess::kReadOnly:
++      return PROT_READ;
++    case PageAccess::kReadWrite:
++      return PROT_READ | PROT_WRITE;
++    case PageAccess::kExecuteReadOnly:
++      return PROT_READ | PROT_EXEC;
++    case PageAccess::kExecuteReadWrite:
++      return PROT_READ | PROT_WRITE | PROT_EXEC;
++    default:
++      assert_unhandled_case(access);
++      return PROT_NONE;
++  }
++}
++
++int ToShmProt(PageAccess access) {
++  // Execute cannot be asked for at map time; Protect() adds it afterwards.
++  int prot = 0;
++  if (uint32_t(access) & uint32_t(PageAccess::kReadOnly)) {
++    prot |= PS5_SHM_READ;
++  }
++  if ((uint32_t(access) & uint32_t(PageAccess::kReadWrite)) == uint32_t(PageAccess::kReadWrite)) {
++    prot |= PS5_SHM_WRITE;
++  }
++  return prot;
++}
++
++// One tracked range: a view or an anonymous allocation. Slots are claimed
++// under regions_mutex and published by storing `pages` last; readers (which
++// may be signal handlers) only load atomics.
++struct Region {
++  std::atomic<uintptr_t> base{0};
++  std::atomic<size_t> length{0};
++  std::atomic<std::atomic<uint8_t>*> pages{nullptr};
++  bool anonymous = false;
++};
++
++std::atomic<uint64_t> protect_calls{0};
++std::atomic<uint64_t> access_faults{0};
++std::atomic<uint64_t> protect_ns{0};
++
++constexpr size_t kMaxRegions = 256;
++Region regions[kMaxRegions];
++std::mutex regions_mutex;
++
++Region* FindRegion(uintptr_t address) {
++  for (Region& region : regions) {
++    std::atomic<uint8_t>* pages = region.pages.load(std::memory_order_acquire);
++    if (!pages) {
++      continue;
++    }
++    uintptr_t base = region.base.load(std::memory_order_relaxed);
++    if (address >= base && address - base < region.length.load(std::memory_order_relaxed)) {
++      return &region;
++    }
++  }
++  return nullptr;
++}
++
++bool TrackRegion(void* base, size_t length, PageAccess access, bool anonymous) {
++  size_t page_count = (length + kPageSize - 1) >> kPageShift;
++  auto* pages = new (std::nothrow) std::atomic<uint8_t>[page_count];
++  if (!pages) {
++    return false;
++  }
++  for (size_t i = 0; i < page_count; ++i) {
++    pages[i].store(uint8_t(access), std::memory_order_relaxed);
++  }
++  std::lock_guard<std::mutex> lock(regions_mutex);
++  for (Region& region : regions) {
++    if (region.pages.load(std::memory_order_relaxed)) {
++      continue;
++    }
++    region.base.store(reinterpret_cast<uintptr_t>(base), std::memory_order_relaxed);
++    region.length.store(length, std::memory_order_relaxed);
++    region.anonymous = anonymous;
++    region.pages.store(pages, std::memory_order_release);
++    return true;
++  }
++  delete[] pages;
++  REXSYS_ERROR("memory_ps5: out of region slots");
++  return false;
++}
++
++// Returns the tracked length, or 0 when the address is not a region base.
++size_t UntrackRegion(void* base, bool* out_anonymous) {
++  std::lock_guard<std::mutex> lock(regions_mutex);
++  for (Region& region : regions) {
++    std::atomic<uint8_t>* pages = region.pages.load(std::memory_order_relaxed);
++    if (!pages || region.base.load(std::memory_order_relaxed) != reinterpret_cast<uintptr_t>(base)) {
++      continue;
++    }
++    size_t length = region.length.load(std::memory_order_relaxed);
++    if (out_anonymous) {
++      *out_anonymous = region.anonymous;
++    }
++    region.pages.store(nullptr, std::memory_order_release);
++    // The page record is leaked on purpose: a signal handler on another
++    // thread may still be reading it, and regions are released only at exit.
++    return length;
++  }
++  return 0;
++}
++
++void RecordProtection(uintptr_t address, size_t length, PageAccess access) {
++  while (length) {
++    Region* region = FindRegion(address);
++    if (!region) {
++      return;
++    }
++    uintptr_t base = region->base.load(std::memory_order_relaxed);
++    size_t region_length = region->length.load(std::memory_order_relaxed);
++    std::atomic<uint8_t>* pages = region->pages.load(std::memory_order_acquire);
++    size_t in_region = std::min(length, size_t(base + region_length - address));
++    size_t first = (address - base) >> kPageShift;
++    size_t last = (address - base + in_region - 1) >> kPageShift;
++    for (size_t i = first; i <= last; ++i) {
++      pages[i].store(uint8_t(access), std::memory_order_relaxed);
++    }
++    address += in_region;
++    length -= in_region;
++  }
++}
++
++}  // namespace
++
++size_t page_size() {
++  return kPageSize;
++}
++
++size_t allocation_granularity() {
++  return kAllocationGranularity;
++}
++
++bool IsWritableExecutableMemorySupported() {
++  return true;
++}
++
++void* AllocFixed(void* base_address, size_t length, AllocationType allocation_type,
++                 PageAccess access) {
++  PageAccess initial = allocation_type == AllocationType::kReserve ? PageAccess::kNoAccess : access;
++
++  if (base_address) {
++    // The only fixed addresses the runtime asks for lie inside views it
++    // already mapped (guest heaps): committing or reserving there is a
++    // protection change, as on macOS.
++    uintptr_t address = reinterpret_cast<uintptr_t>(base_address);
++    if ((address % kPageSize) != 0 || (length % kPageSize) != 0) {
++      return nullptr;
++    }
++    if (!FindRegion(address)) {
++      REXSYS_ERROR("memory_ps5: AllocFixed at {} is outside every mapped range", base_address);
++      return nullptr;
++    }
++    if (mprotect(base_address, length, ToProt(initial)) != 0) {
++      return nullptr;
++    }
++    RecordProtection(address, length, initial);
++    return base_address;
++  }
++
++  length = rex::round_up(length, kPageSize);
++  // Execute is added after the map, like for direct memory.
++  int map_prot = ToProt(initial) & ~PROT_EXEC;
++  void* result = mmap(nullptr, length, map_prot, MAP_PRIVATE | MAP_ANON, -1, 0);
++  if (result == MAP_FAILED) {
++    REXSYS_ERROR("memory_ps5: mmap of 0x{:X} bytes failed: {}", length, std::strerror(errno));
++    return nullptr;
++  }
++  if ((ToProt(initial) & PROT_EXEC) && mprotect(result, length, ToProt(initial)) != 0) {
++    munmap(result, length);
++    return nullptr;
++  }
++  if (!TrackRegion(result, length, initial, true)) {
++    munmap(result, length);
++    return nullptr;
++  }
++  return result;
++}
++
++bool DeallocFixed(void* base_address, size_t length, DeallocationType deallocation_type) {
++  switch (deallocation_type) {
++    case DeallocationType::kDecommit: {
++      if (mprotect(base_address, length, PROT_NONE) != 0) {
++        return false;
++      }
++      RecordProtection(reinterpret_cast<uintptr_t>(base_address), length, PageAccess::kNoAccess);
++      return true;
++    }
++    case DeallocationType::kRelease: {
++      bool anonymous = false;
++      size_t tracked_length = UntrackRegion(base_address, &anonymous);
++      if (!tracked_length || !anonymous) {
++        return false;
++      }
++      return munmap(base_address, tracked_length) == 0;
++    }
++    default:
++      assert_always();
++      return false;
++  }
++}
++
++uint64_t Ps5ConsumeProtectionNanoseconds() {
++  return protect_ns.exchange(0, std::memory_order_relaxed);
++}
++
++void Ps5ConsumeProtectionStats(uint64_t& protect_calls_out, uint64_t& fault_count_out) {
++  protect_calls_out = protect_calls.exchange(0, std::memory_order_relaxed);
++  fault_count_out = access_faults.exchange(0, std::memory_order_relaxed);
++}
++
++void Ps5NoteAccessFault() {
++  access_faults.fetch_add(1, std::memory_order_relaxed);
++}
++
++bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* out_old_access) {
++  protect_calls.fetch_add(1, std::memory_order_relaxed);
++  if (out_old_access) {
++    size_t query_length = length;
++    if (!QueryProtect(base_address, query_length, *out_old_access)) {
++      *out_old_access = PageAccess::kNoAccess;
++    }
++  }
++  timespec before;
++  timespec after;
++  clock_gettime(CLOCK_MONOTONIC, &before);
++  const int protect_result = mprotect(base_address, length, ToProt(access));
++  clock_gettime(CLOCK_MONOTONIC, &after);
++  protect_ns.fetch_add(uint64_t((after.tv_sec - before.tv_sec) * 1000000000ll +
++                                (after.tv_nsec - before.tv_nsec)),
++                       std::memory_order_relaxed);
++  if (protect_result != 0) {
++    REXSYS_ERROR("mprotect({}, 0x{:X}, {}) failed: {} ({})", base_address, length, ToProt(access),
++                 std::strerror(errno), errno);
++    return false;
++  }
++  RecordProtection(reinterpret_cast<uintptr_t>(base_address), length, access);
++  return true;
++}
++
++// Async-signal-safe: loads atomics only.
++bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
++  access_out = PageAccess::kNoAccess;
++  uintptr_t address = reinterpret_cast<uintptr_t>(base_address) & ~uintptr_t(kPageSize - 1);
++  Region* region = FindRegion(address);
++  if (!region) {
++    length = 0;
++    return false;
++  }
++  uintptr_t base = region->base.load(std::memory_order_relaxed);
++  std::atomic<uint8_t>* pages = region->pages.load(std::memory_order_acquire);
++  size_t page_count = (region->length.load(std::memory_order_relaxed) + kPageSize - 1) >> kPageShift;
++  size_t first = (address - base) >> kPageShift;
++  uint8_t access = pages[first].load(std::memory_order_relaxed);
++  size_t end = first + 1;
++  while (end < page_count && pages[end].load(std::memory_order_relaxed) == access) {
++    ++end;
++  }
++  access_out = PageAccess(access);
++  length = (end - first) << kPageShift;
++  return true;
++}
++
++FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
++                                          PageAccess access, bool commit) {
++  (void)path;
++  (void)access;
++  (void)commit;
++  auto* shm = new (std::nothrow) ps5_shm{};
++  if (!shm) {
++    return kFileMappingHandleInvalid;
++  }
++  int result = ps5_shm_create(length, shm);
++  if (result != 0) {
++    REXSYS_ERROR("memory_ps5: direct-memory object of 0x{:X} bytes refused (0x{:08X})", length,
++                 uint32_t(result));
++    delete shm;
++    return kFileMappingHandleInvalid;
++  }
++  return reinterpret_cast<FileMappingHandle>(shm);
++}
++
++void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
++  (void)path;
++  if (handle == kFileMappingHandleInvalid) {
++    return;
++  }
++  auto* shm = reinterpret_cast<ps5_shm*>(handle);
++  ps5_shm_destroy(shm);
++  delete shm;
++}
++
++void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
++                  size_t file_offset) {
++  if (handle == kFileMappingHandleInvalid || (file_offset % kAllocationGranularity) != 0) {
++    return nullptr;
++  }
++  auto* shm = reinterpret_cast<ps5_shm*>(handle);
++  void* view = nullptr;
++  // A fixed address must lie in a range reserved with ps5_vrange_reserve.
++  int result = ps5_shm_map(shm, file_offset, length, base_address, ToShmProt(access),
++                           base_address ? PS5_SHM_FIXED : 0u, &view);
++  if (result != 0 || !view) {
++    REXSYS_ERROR("memory_ps5: view at {} (0x{:X} bytes, offset 0x{:X}) refused (0x{:08X})",
++                 base_address, length, file_offset, uint32_t(result));
++    return nullptr;
++  }
++  if (base_address && view != base_address) {
++    ps5_shm_unmap(view, length, 0);
++    return nullptr;
++  }
++  if (uint32_t(access) & (uint32_t(PageAccess::kExecuteReadOnly) & ~uint32_t(PageAccess::kReadOnly))) {
++    if (mprotect(view, length, ToProt(access)) != 0) {
++      ps5_shm_unmap(view, length, base_address ? PS5_SHM_KEEP_RESERVED : 0u);
++      return nullptr;
++    }
++  }
++  if (!TrackRegion(view, length, access, false)) {
++    ps5_shm_unmap(view, length, base_address ? PS5_SHM_KEEP_RESERVED : 0u);
++    return nullptr;
++  }
++  return view;
++}
++
++bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
++  (void)handle;
++  UntrackRegion(base_address, nullptr);
++  // Views of the guest arena sit in a reserved range; keep the hole reserved
++  // so a retry at the same base can map into it again.
++  return ps5_shm_unmap(base_address, length, PS5_SHM_KEEP_RESERVED) == 0;
++}
++
++}  // namespace memory
++}  // namespace rex
+diff --git a/src/core/platform/console_posix.cpp b/src/core/platform/console_posix.cpp
+index 669842b..4f2ace5 100644
+--- a/src/core/platform/console_posix.cpp
++++ b/src/core/platform/console_posix.cpp
+@@ -12,7 +12,7 @@
+ #include <rex/platform.h>
+ #include <rex/platform/console.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5, "This file is POSIX-only");
+ 
+ #include <unistd.h>
+ 
+diff --git a/src/core/platform/env_posix.cpp b/src/core/platform/env_posix.cpp
+index fb794b2..7483b43 100644
+--- a/src/core/platform/env_posix.cpp
++++ b/src/core/platform/env_posix.cpp
+@@ -12,7 +12,7 @@
+ #include <rex/platform.h>
+ #include <rex/platform/env.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5, "This file is POSIX-only");
+ 
+ #include <cstdlib>
+ #include <string>
+diff --git a/src/core/seh_posix.cpp b/src/core/seh_posix.cpp
+index 5e0a932..cbec078 100644
+--- a/src/core/seh_posix.cpp
++++ b/src/core/seh_posix.cpp
+@@ -9,7 +9,7 @@
+ #include <rex/platform.h>
+ #include <rex/platform/seh.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5, "This file is POSIX-only");
+ 
+ #include <signal.h>
+ #include <cstdlib>  // std::abort()
+diff --git a/src/core/socket_posix.cpp b/src/core/socket_posix.cpp
+index b4b885a..19ace70 100644
+--- a/src/core/socket_posix.cpp
++++ b/src/core/socket_posix.cpp
+@@ -1,7 +1,7 @@
+ #include <rex/net/socket.h>
+ #include <rex/platform.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5, "This file is POSIX-only");
+ 
+ #include <sys/ioctl.h>
+ #include <unistd.h>
+diff --git a/src/core/thread_dump_ps5.cpp b/src/core/thread_dump_ps5.cpp
+new file mode 100644
+index 0000000..e197575
+--- /dev/null
++++ b/src/core/thread_dump_ps5.cpp
+@@ -0,0 +1,264 @@
++/**
++ * ReXGlue runtime - PlayStation 5 stall diagnostics (see the header).
++ *
++ * A watchdog thread signals each registered thread in turn. The handler,
++ * running on that thread, writes a small header (thread id and the
++ * interrupted rip/rsp/rbp) and then the stack itself, from the interrupted
++ * stack pointer upwards, with write(): a write from an unmapped address fails
++ * with EFAULT instead of faulting, which is how the end of the stack is found
++ * without knowing its bounds. Only async-signal-safe calls are made there.
++ */
++
++#include <rex/thread/thread_dump_ps5.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <thread>
++
++#include <fcntl.h>
++#include <pthread.h>
++#include <pthread_np.h>
++#include <semaphore.h>
++#include <signal.h>
++#include <sys/stat.h>
++#include <ucontext.h>
++#include <unistd.h>
++
++#include <rex/platform.h>
++
++static_assert(REX_PLATFORM_PS5, "This file is PS5-only");
++
++namespace rex::thread::ps5 {
++
++namespace {
++
++constexpr int kDumpSignal = SIGPROF;
++constexpr size_t kMaxThreads = 256;
++constexpr size_t kChunk = 16384;
++constexpr size_t kMaxStackBytes = 1024 * 1024;
++constexpr const char* kDirectory = "/data/rexglue/threads";
++
++struct Header {
++  uint64_t magic;  // "TTDUMP01"
++  uint64_t thread_id;
++  uint64_t rip;
++  uint64_t rsp;
++  uint64_t rbp;
++};
++
++// A profile sample: the same, with the number of stack bytes that follow.
++struct SampleHeader {
++  uint64_t magic;  // "TTPROF01"
++  uint64_t thread_id;
++  uint64_t rip;
++  uint64_t rsp;
++  uint64_t stack_bytes;
++};
++constexpr size_t kSampleStackBytes = 2048;
++constexpr const char* kProfileDirectory = "/data/rexglue/profile";
++std::atomic<bool> sampling{false};
++std::atomic<bool> profile_requested{false};
++std::atomic<bool> profiler_started{false};
++
++std::atomic<pthread_t> threads[kMaxThreads];
++std::atomic<int> dump_fd{-1};
++sem_t dump_done;
++std::atomic<bool> handler_installed{false};
++
++void DumpHandler(int, siginfo_t*, void* context) {
++  const int fd = dump_fd.load(std::memory_order_acquire);
++  if (fd >= 0 && sampling.load(std::memory_order_acquire)) {
++    const auto& mc = static_cast<ucontext_t*>(context)->uc_mcontext;
++    // "TTPROF01" as bytes in the file. The byte count is filled in afterwards.
++    SampleHeader header{0x3130464f52505454ull, uint64_t(pthread_getthreadid_np()),
++                        uint64_t(mc.mc_rip), uint64_t(mc.mc_rsp), 0};
++    const off_t start = lseek(fd, 0, SEEK_END);
++    (void)write(fd, &header, sizeof(header));
++    uintptr_t address = uintptr_t(mc.mc_rsp) & ~uintptr_t(7);
++    uint64_t written = 0;
++    while (written < kSampleStackBytes) {
++      size_t count = kChunk - (address & (kChunk - 1));
++      if (count > kSampleStackBytes - written) {
++        count = kSampleStackBytes - written;
++      }
++      if (write(fd, reinterpret_cast<const void*>(address), count) != ssize_t(count)) {
++        // A short write would leave a partial chunk; drop back to what is whole.
++        (void)ftruncate(fd, start + off_t(sizeof(header)) + off_t(written));
++        break;
++      }
++      address += count;
++      written += count;
++    }
++    (void)pwrite(fd, &written, sizeof(written), start + off_t(offsetof(SampleHeader, stack_bytes)));
++  } else if (fd >= 0) {
++    const auto& mc = static_cast<ucontext_t*>(context)->uc_mcontext;
++    // "TTDUMP01" as bytes in the file.
++    Header header{0x3130504d55445454ull, uint64_t(pthread_getthreadid_np()), uint64_t(mc.mc_rip),
++                  uint64_t(mc.mc_rsp), uint64_t(mc.mc_rbp)};
++    (void)write(fd, &header, sizeof(header));
++    uintptr_t address = uintptr_t(mc.mc_rsp) & ~uintptr_t(7);
++    size_t written = 0;
++    while (written < kMaxStackBytes) {
++      // Up to the next chunk boundary, so each write stays inside one page run.
++      size_t count = kChunk - (address & (kChunk - 1));
++      if (write(fd, reinterpret_cast<const void*>(address), count) != ssize_t(count)) {
++        break;
++      }
++      address += count;
++      written += count;
++    }
++  }
++  sem_post(&dump_done);
++}
++
++void DumpAll(int round) {
++  mkdir("/data/rexglue", 0777);
++  mkdir(kDirectory, 0777);
++  for (size_t i = 0; i < kMaxThreads; ++i) {
++    pthread_t thread = threads[i].load(std::memory_order_acquire);
++    if (!thread || pthread_equal(thread, pthread_self())) {
++      continue;
++    }
++    char path[128];
++    std::snprintf(path, sizeof(path), "%s/round%d_slot%03zu.bin", kDirectory, round, i);
++    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
++    if (fd < 0) {
++      continue;
++    }
++    dump_fd.store(fd, std::memory_order_release);
++    if (pthread_kill(thread, kDumpSignal) == 0) {
++      timespec deadline;
++      clock_gettime(CLOCK_REALTIME, &deadline);
++      deadline.tv_sec += 2;
++      (void)sem_timedwait(&dump_done, &deadline);
++    }
++    dump_fd.store(-1, std::memory_order_release);
++    close(fd);
++  }
++}
++
++void InstallHandler() {
++  if (handler_installed.exchange(true)) {
++    return;
++  }
++  sem_init(&dump_done, 0, 0);
++  struct sigaction action {};
++  action.sa_sigaction = DumpHandler;
++  action.sa_flags = SA_SIGINFO | SA_RESTART;
++  sigemptyset(&action.sa_mask);
++  sigaction(kDumpSignal, &action, nullptr);
++}
++
++void RunProfile() {
++  constexpr int kSamples = 300;
++  mkdir("/data/rexglue", 0777);
++  mkdir(kProfileDirectory, 0777);
++  int fds[kMaxThreads];
++  for (size_t i = 0; i < kMaxThreads; ++i) {
++    fds[i] = -1;
++  }
++  sampling.store(true, std::memory_order_release);
++  for (int sample = 0; sample < kSamples; ++sample) {
++    for (size_t i = 0; i < kMaxThreads; ++i) {
++      pthread_t thread = threads[i].load(std::memory_order_acquire);
++      if (!thread || pthread_equal(thread, pthread_self())) {
++        continue;
++      }
++      if (fds[i] < 0) {
++        char path[128];
++        std::snprintf(path, sizeof(path), "%s/slot%03zu.bin", kProfileDirectory, i);
++        fds[i] = open(path, O_RDWR | O_CREAT | O_TRUNC, 0666);
++        if (fds[i] < 0) {
++          continue;
++        }
++      }
++      dump_fd.store(fds[i], std::memory_order_release);
++      if (pthread_kill(thread, kDumpSignal) == 0) {
++        timespec deadline;
++        clock_gettime(CLOCK_REALTIME, &deadline);
++        deadline.tv_nsec += 100 * 1000 * 1000;
++        if (deadline.tv_nsec >= 1000000000) {
++          deadline.tv_nsec -= 1000000000;
++          deadline.tv_sec += 1;
++        }
++        (void)sem_timedwait(&dump_done, &deadline);
++      }
++      dump_fd.store(-1, std::memory_order_release);
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(31));
++  }
++  sampling.store(false, std::memory_order_release);
++  for (int fd : fds) {
++    if (fd >= 0) {
++      close(fd);
++    }
++  }
++  // Marks a finished run for whoever fetches the files.
++  char path[128];
++  std::snprintf(path, sizeof(path), "%s/done", kProfileDirectory);
++  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
++  if (fd >= 0) {
++    close(fd);
++  }
++}
++
++}  // namespace
++
++void StartProfilerService() {
++  if (profiler_started.exchange(true)) {
++    return;
++  }
++  InstallHandler();
++  std::thread([] {
++    for (;;) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(100));
++      if (profile_requested.exchange(false)) {
++        RunProfile();
++        profile_requested.store(false);
++      }
++    }
++  }).detach();
++}
++
++void RequestProfile() {
++  profile_requested.store(true);
++}
++
++void RegisterThreadForDump() {
++  pthread_t self = pthread_self();
++  for (auto& slot : threads) {
++    pthread_t empty = pthread_t(0);
++    if (slot.compare_exchange_strong(empty, self)) {
++      return;
++    }
++  }
++}
++
++void UnregisterThreadForDump() {
++  pthread_t self = pthread_self();
++  for (auto& slot : threads) {
++    pthread_t expected = self;
++    if (slot.compare_exchange_strong(expected, pthread_t(0))) {
++      return;
++    }
++  }
++}
++
++void StartThreadDumpWatchdog(int seconds) {
++  static std::atomic<bool> watchdog_started{false};
++  if (seconds <= 0 || watchdog_started.exchange(true)) {
++    return;
++  }
++  InstallHandler();
++  std::thread([seconds] {
++    for (int round = 1; round <= 3; ++round) {
++      std::this_thread::sleep_for(std::chrono::seconds(seconds));
++      DumpAll(round);
++    }
++  }).detach();
++}
++
++}  // namespace rex::thread::ps5
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index edded88..8dfec8f 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -9,7 +9,7 @@
+ #include <rex/platform.h>
+ #include <rex/thread.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5, "This file is POSIX-only");
+ 
+ #include <signal.h>
+ 
+@@ -30,6 +30,21 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ 
+ #include <fcntl.h>
+ #endif
++#if REX_PLATFORM_PS5
++#include <pthread_np.h>
++
++#include <ps5platform/shm.h>
++
++#include <rex/thread/thread_dump_ps5.h>
++#endif
++
++// Platforms without Linux realtime-signal queueing and thread naming: signals
++// are delivered with pthread_kill and carry no payload.
++#if defined(__APPLE__) || REX_PLATFORM_PS5
++#define REX_THREAD_PLAIN_SIGNALS 1
++#else
++#define REX_THREAD_PLAIN_SIGNALS 0
++#endif
+ #include <sys/syscall.h>
+ #include <sys/time.h>
+ #include <sys/types.h>
+@@ -115,7 +130,7 @@ enum class SignalType {
+ };
+ 
+ int GetSystemSignal(SignalType num) {
+-#if defined(__APPLE__)
++#if REX_THREAD_PLAIN_SIGNALS
+   // macOS has no realtime signals (SIGRTMIN..SIGRTMAX); map the runtime's
+   // signals onto the two user-defined signals.
+   switch (num) {
+@@ -135,7 +150,7 @@ int GetSystemSignal(SignalType num) {
+ }
+ 
+ SignalType GetSystemSignalType(int num) {
+-#if defined(__APPLE__)
++#if REX_THREAD_PLAIN_SIGNALS
+   switch (num) {
+     case SIGUSR1:
+       return SignalType::kThreadSuspend;
+@@ -178,6 +193,8 @@ void EnableAffinityConfiguration() {}
+ uint32_t current_thread_system_id() {
+ #if defined(__APPLE__)
+   return static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
++#elif REX_PLATFORM_PS5
++  return static_cast<uint32_t>(pthread_getthreadid_np());
+ #else
+   return static_cast<uint32_t>(syscall(SYS_gettid));
+ #endif
+@@ -654,10 +671,51 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     pthread_attr_t attr;
+     if (pthread_attr_init(&attr) != 0)
+       return false;
++#if REX_PLATFORM_PS5
++    // libkernel takes a stack of 2 MiB or more from the title's flexible
++    // memory, about 400 MiB in all: at the 16 MiB the runtime asks for per
++    // guest thread, creation failed around the 25th thread (seen on hardware
++    // as STATUS_NO_MEMORY when a game mode started its workers). Place the
++    // stack in direct memory instead, in a reserved range whose first 64 KiB
++    // stay unmapped as a guard, and cap it: recompiled code does not need a
++    // desktop-sized stack.
++    {
++      constexpr size_t kGuard = 0x10000;
++      constexpr size_t kMaxStack = 8u << 20;
++      size_t stack_bytes = std::min<size_t>(std::max<size_t>(params.stack_size, 1u << 20), kMaxStack);
++      stack_bytes = (stack_bytes + 0xFFFF) & ~size_t(0xFFFF);
++      void* range = nullptr;
++      void* view = nullptr;
++      if (ps5_shm_create(stack_bytes, &ps5_stack_.memory) != 0) {
++        pthread_attr_destroy(&attr);
++        return false;
++      }
++      if (ps5_vrange_reserve(stack_bytes + kGuard, nullptr, 0x10000, &range) != 0 || !range ||
++          ps5_shm_map(&ps5_stack_.memory, 0, stack_bytes,
++                      static_cast<uint8_t*>(range) + kGuard, PS5_SHM_READ | PS5_SHM_WRITE,
++                      PS5_SHM_FIXED, &view) != 0) {
++        if (range) {
++          ps5_vrange_release(range, stack_bytes + kGuard);
++        }
++        ps5_shm_destroy(&ps5_stack_.memory);
++        pthread_attr_destroy(&attr);
++        return false;
++      }
++      ps5_stack_.range = range;
++      ps5_stack_.view = view;
++      ps5_stack_.bytes = stack_bytes;
++      if (pthread_attr_setstack(&attr, view, stack_bytes) != 0) {
++        ReleasePs5Stack();
++        pthread_attr_destroy(&attr);
++        return false;
++      }
++    }
++#else
+     if (pthread_attr_setstacksize(&attr, params.stack_size) != 0) {
+       pthread_attr_destroy(&attr);
+       return false;
+     }
++#endif
+     if (params.initial_priority != 0) {
+       sched_param sched{};
+       sched.sched_priority = params.initial_priority + 1;
+@@ -672,6 +730,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     }
+     if (pthread_create(&thread_, &attr, ThreadStartRoutine, start_data) != 0) {
+       pthread_attr_destroy(&attr);
++#if REX_PLATFORM_PS5
++      ReleasePs5Stack();
++#endif
+       return false;
+     }
+     pthread_attr_destroy(&attr);
+@@ -721,6 +782,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+         std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+         rex::string::copy_truncating(result.data(), android_pre_api_26_name_, result.size());
+       }
++#elif REX_PLATFORM_PS5
++      // No portable getter in the PS5 libc headers; names are write-only here.
++      result[0] = '\0';
+ #else
+       if (pthread_getname_np(thread_, result.data(), result.size() - 1) != 0) {
+         assert_always();
+@@ -739,6 +803,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       if (pthread_equal(thread_, pthread_self())) {
+         pthread_setname_np(std::string(name).c_str());
+       }
++#elif REX_PLATFORM_PS5
++      pthread_set_name_np(thread_, std::string(name).c_str());
+ #else
+       pthread_setname_np(thread_, std::string(name).c_str());
+ #endif
+@@ -761,13 +827,18 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+ #if defined(__APPLE__)
+   uint32_t system_id() const { return static_cast<uint32_t>(pthread_mach_thread_np(thread_)); }
++#elif REX_PLATFORM_PS5
++  // pthread_t is a pointer here; fold it into a stable 32-bit identifier.
++  uint32_t system_id() const {
++    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(thread_) >> 4);
++  }
+ #else
+   uint32_t system_id() const { return static_cast<uint32_t>(thread_); }
+ #endif
+ 
+   uint64_t affinity_mask() {
+     WaitStarted();
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || REX_PLATFORM_PS5
+     // macOS doesn't expose Linux-style pthread affinity masks; report every
+     // logical processor as available.
+     auto cpu_count = std::min<uint32_t>(logical_processor_count(), 64);
+@@ -798,7 +869,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+   void set_affinity_mask(uint64_t mask) {
+     WaitStarted();
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || REX_PLATFORM_PS5
+     // macOS doesn't expose Linux-style pthread affinity masks; keep this a
+     // no-op so higher layers can build and run.
+     (void)mask;
+@@ -871,7 +942,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       return;
+     }
+ 
+-#if defined(__APPLE__)
++#if REX_THREAD_PLAIN_SIGNALS
+     // macOS has no sigqueue/pthread_sigqueue; pthread_kill delivers the signal
+     // without the sigval payload.
+     int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
+@@ -1020,6 +1091,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     if (thread_) {
+       pthread_join(thread_, nullptr);
+     }
++#if REX_PLATFORM_PS5
++    // Only once the thread has been joined is nothing running on it.
++    ReleasePs5Stack();
++#endif
+ #if defined(__APPLE__)
+     if (suspend_sem_ != SEM_FAILED) {
+       sem_close(suspend_sem_);
+@@ -1029,6 +1104,23 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     sem_destroy(&suspend_sem_);
+ #endif
+   }
++#if REX_PLATFORM_PS5
++  struct Ps5Stack {
++    ps5_shm memory{};
++    void* range = nullptr;
++    void* view = nullptr;
++    size_t bytes = 0;
++  } ps5_stack_;
++  void ReleasePs5Stack() {
++    if (!ps5_stack_.range) {
++      return;
++    }
++    ps5_shm_unmap(ps5_stack_.view, ps5_stack_.bytes, PS5_SHM_KEEP_RESERVED);
++    ps5_vrange_release(ps5_stack_.range, ps5_stack_.bytes + 0x10000);
++    ps5_shm_destroy(&ps5_stack_.memory);
++    ps5_stack_ = Ps5Stack{};
++  }
++#endif
+   pthread_t thread_;
+   bool signaled_;
+   int exit_code_;
+@@ -1434,6 +1526,10 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+     thread->handle_.state_signal_.notify_all();
+   }
+ 
++#if REX_PLATFORM_PS5
++  ps5::RegisterThreadForDump();
++#endif
++
+   if (create_suspended) {
+     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
+     thread->handle_.state_signal_.wait(lock,
+@@ -1442,6 +1538,10 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+ 
+   start_routine();
+ 
++#if REX_PLATFORM_PS5
++  ps5::UnregisterThreadForDump();
++#endif
++
+   {
+     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
+     thread->handle_.state_ = State::kFinished;
+@@ -1514,6 +1614,8 @@ void Thread::Exit(int exit_code) {
+ void set_current_thread_name(const std::string_view name) {
+ #if defined(__APPLE__)
+   pthread_setname_np(std::string(name).c_str());
++#elif REX_PLATFORM_PS5
++  pthread_set_name_np(pthread_self(), std::string(name).c_str());
+ #else
+   pthread_setname_np(pthread_self(), std::string(name).c_str());
+ #endif
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index 0d8f8af..07bc7db 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -96,7 +96,12 @@ if(REXGLUE_USE_D3D12)
+         ${REXGPU_XENOS_D3D12_SOURCES})
+ endif()
+ 
+-add_library(rexgpu-xenos SHARED ${REXGPU_XENOS_SOURCES})
++if(PS5)
++    # Linked statically into the title; see gpu_plugin_loader.cpp.
++    add_library(rexgpu-xenos STATIC ${REXGPU_XENOS_SOURCES})
++else()
++    add_library(rexgpu-xenos SHARED ${REXGPU_XENOS_SOURCES})
++endif()
+ add_library(rex::gpu-xenos ALIAS rexgpu-xenos)
+ 
+ set_target_properties(rexgpu-xenos PROPERTIES
+diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
+index ec0df7c..49ebfc9 100644
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -22,6 +22,9 @@
+ 
+ namespace rex::graphics {
+ 
++std::atomic<uint32_t> shared_memory_unwatch_block_log2{6};
++std::atomic<bool> shared_memory_watch_whole_block{false};
++
+ SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
+   page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));
+ }
+@@ -309,9 +312,22 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
+   }
+ 
+   if (memory_invalidation_callback_handle_) {
++    uint32_t watch_page_first = valid_page_first;
++    uint32_t watch_page_last = valid_page_last;
++    if (shared_memory_watch_whole_block.load(std::memory_order_relaxed)) {
++      // Watching a page that holds nothing valid is harmless (a write to it
++      // faults once and changes nothing), and later uploads in the block then
++      // find it watched already.
++      const uint32_t block_mask =
++          (uint32_t(1) << std::min(shared_memory_unwatch_block_log2.load(std::memory_order_relaxed),
++                                   uint32_t(6))) - 1;
++      watch_page_first &= ~block_mask;
++      watch_page_last = std::min(watch_page_last | block_mask,
++                                 uint32_t((kBufferSize - 1) >> page_size_log2_));
++    }
+     memory().EnablePhysicalMemoryAccessCallbacks(
+-        valid_page_first << page_size_log2_,
+-        (valid_page_last - valid_page_first + 1) << page_size_log2_, true, false);
++        watch_page_first << page_size_log2_,
++        (watch_page_last - watch_page_first + 1) << page_size_log2_, true, false);
+   }
+ }
+ 
+@@ -494,6 +510,8 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+ 
+   auto global_lock = global_critical_region_.Acquire();
+ 
++  const uint32_t requested_page_first = page_first;
++  const uint32_t requested_page_last = page_last;
+   if (!exact_range) {
+     // Check if a somewhat wider range (up to 256 KB with 4 KB pages) can be
+     // invalidated - if no GPU-written data nearby that was not intended to be
+@@ -514,6 +532,11 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+       page_last =
+           (page_last & ~uint32_t(63)) + (std::max(rex::tzcnt(gpu_written_end), uint8_t(1)) - 1);
+     }
++    const uint32_t block_mask =
++        (uint32_t(1) << std::min(shared_memory_unwatch_block_log2.load(std::memory_order_relaxed),
++                                 uint32_t(6))) - 1;
++    page_first = std::max(page_first, requested_page_first & ~block_mask);
++    page_last = std::min(page_last, requested_page_last | block_mask);
+   }
+ 
+   for (uint32_t i = block_first; i <= block_last; ++i) {
+diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
+index 3ea3535..90cf66d 100644
+--- a/src/input/CMakeLists.txt
++++ b/src/input/CMakeLists.txt
+@@ -29,10 +29,15 @@ target_include_directories(rexinput PUBLIC
+     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+ )
+-if(WIN32)
++if(PS5)
++    target_sources(rexinput PRIVATE ps5/ps5_input_driver.cpp)
++elseif(WIN32)
+     target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp xinput/xinput_input_driver.cpp)
+ else()
+     target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp)
+ endif()
+ 
+-target_link_libraries(rexinput PUBLIC rexcore rexui SDL3::SDL3)
++target_link_libraries(rexinput PUBLIC rexcore rexui)
++if(NOT PS5)
++    target_link_libraries(rexinput PUBLIC SDL3::SDL3)
++endif()
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 813bb1c..eca5511 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -19,7 +19,11 @@
+ #include <rex/input/input_system.h>
+ #include <rex/input/mnk/mnk_input_driver.h>
+ #include <rex/input/nop/nop_input_driver.h>
++#if REX_PLATFORM_PS5
++#include <rex/input/ps5/ps5_input_driver.h>
++#else
+ #include <rex/input/sdl/sdl_input_driver.h>
++#endif
+ #include <rex/input/state_merge.h>
+ #include <rex/input/xinput/xinput_input_driver.h>
+ #include <rex/logging.h>
+@@ -334,12 +338,21 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+     }
+ #endif
+ 
++#if REX_PLATFORM_PS5
++    {
++      auto ps5_driver = std::make_unique<ps5::PS5InputDriver>(nullptr, 0);
++      if (ps5_driver->Setup() == X_STATUS_SUCCESS) {
++        input->AddDriver(std::move(ps5_driver));
++      }
++    }
++#else
+     if (REXCVAR_GET(input_backend) == "sdl") {
+       auto sdl_driver = std::make_unique<sdl::SDLInputDriver>(nullptr, 0);
+       if (sdl_driver->Setup() == X_STATUS_SUCCESS) {
+         input->AddDriver(std::move(sdl_driver));
+       }
+     }
++#endif
+ 
+     // MnK driver (keyboard/mouse -> controller emulation)
+     auto mnk_driver = std::make_unique<mnk::MnkInputDriver>(nullptr, 0);
+diff --git a/src/input/ps5/ps5_input_driver.cpp b/src/input/ps5/ps5_input_driver.cpp
+new file mode 100644
+index 0000000..325dc82
+--- /dev/null
++++ b/src/input/ps5/ps5_input_driver.cpp
+@@ -0,0 +1,224 @@
++/**
++ * ReXGlue runtime - PlayStation 5 controller input (scePad).
++ *
++ * One DualSense, the one of the user who launched the title, presented to the
++ * guest as controller 0. Cross/Circle/Square/Triangle sit where A/B/X/Y do on
++ * an Xbox 360 pad, Options is Start and the touch-pad click is Back.
++ */
++
++#include <algorithm>
++#include <cstring>
++
++#include <rex/input/flags.h>
++#include <rex/input/ps5/ps5_input_driver.h>
++#include <rex/logging.h>
++#include <rex/platform/ps5_sce.h>
++#include <rex/thread/thread_dump_ps5.h>
++
++namespace rex::input::ps5 {
++
++using namespace rex::platform::ps5;
++
++namespace {
++
++// A single device, so its handle is a constant.
++constexpr rex::input::DeviceId kPs5Pad = static_cast<rex::input::DeviceId>(0x50533550);
++
++int16_t ScaleAxis(uint8_t raw, bool invert) {
++  int32_t centered = int32_t(raw) - 128;
++  if (invert) {
++    centered = -centered;
++  }
++  return int16_t(std::clamp(centered * 257, -32768, 32767));
++}
++
++}  // namespace
++
++PS5InputDriver::PS5InputDriver(rex::ui::Window* window, size_t window_z_order)
++    : InputDriver(window, window_z_order) {}
++
++PS5InputDriver::~PS5InputDriver() = default;
++
++X_STATUS PS5InputDriver::Setup() {
++  // Both report "already initialized" when another component got there first.
++  (void)sceUserServiceInitialize(nullptr);
++  (void)scePadInit();
++  std::lock_guard<std::mutex> lock(mutex_);
++  EnsurePadOpen();
++  return X_STATUS_SUCCESS;
++}
++
++bool PS5InputDriver::EnsurePadOpen() {
++  if (pad_handle_ >= 0) {
++    return true;
++  }
++  int32_t user_id = -1;
++  int initial_user_result = sceUserServiceGetInitialUser(&user_id);
++  if (initial_user_result != 0 || user_id < 0) {
++    user_id = 1;
++  }
++  // The handle may already be open (the same user's pad opened elsewhere).
++  int32_t handle = scePadOpen(user_id, 0, 0, nullptr);
++  if (handle < 0) {
++    handle = scePadGetHandle(user_id, 0, 0);
++  }
++  if (handle < 0) {
++    if (!open_failure_logged_) {
++      REXLOG_WARN("PS5 pad not open yet (user {}, initial-user result 0x{:08X}, open 0x{:08X})",
++                  user_id, uint32_t(initial_user_result), uint32_t(handle));
++      open_failure_logged_ = true;
++    }
++    return false;
++  }
++  pad_handle_ = handle;
++  open_failure_logged_ = false;
++  vibration_mode_set_ = scePadSetVibrationMode(pad_handle_, kPadVibrationModeCompatible) == 0;
++  REXLOG_INFO("PS5 pad opened (handle {}, user {}, motor rumble {})", pad_handle_, user_id,
++              vibration_mode_set_ ? "available" : "unavailable");
++  return true;
++}
++
++void PS5InputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
++  DeviceInfo info;
++  info.id = kPs5Pad;
++  info.name = "DualSense";
++  info.guid = "ps5-pad-0";
++  out.push_back(info);
++}
++
++X_RESULT PS5InputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags,
++                                               X_INPUT_CAPABILITIES* out_caps) {
++  (void)flags;
++  if (id != kPs5Pad) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  if (out_caps) {
++    std::memset(out_caps, 0, sizeof(*out_caps));
++    out_caps->type = 0x01;      // XINPUT_DEVTYPE_GAMEPAD
++    out_caps->sub_type = 0x01;  // XINPUT_DEVSUBTYPE_GAMEPAD
++    out_caps->flags = 0;
++    out_caps->gamepad.buttons = 0xFFFF;
++    out_caps->gamepad.left_trigger = 0xFF;
++    out_caps->gamepad.right_trigger = 0xFF;
++    out_caps->gamepad.thumb_lx = static_cast<int16_t>(0x7FFF);
++    out_caps->gamepad.thumb_ly = static_cast<int16_t>(0x7FFF);
++    out_caps->gamepad.thumb_rx = static_cast<int16_t>(0x7FFF);
++    out_caps->gamepad.thumb_ry = static_cast<int16_t>(0x7FFF);
++    out_caps->vibration.left_motor_speed = 0xFFFF;
++    out_caps->vibration.right_motor_speed = 0xFFFF;
++  }
++  return X_ERROR_SUCCESS;
++}
++
++X_RESULT PS5InputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
++  if (id != kPs5Pad) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  std::lock_guard<std::mutex> lock(mutex_);
++
++  uint16_t buttons = 0;
++  uint8_t left_trigger = 0;
++  uint8_t right_trigger = 0;
++  int16_t thumbs[4] = {};
++
++  // Neither the "connected" byte of the pad data nor the window-focus
++  // callback gates this: on hardware the pad read fine but one of the two
++  // kept every button from reaching the game, and a title that is running
++  // has the display to itself anyway.
++  PadData data{};
++  int read_result = -1;
++  if (EnsurePadOpen()) {
++    read_result = scePadReadState(pad_handle_, &data);
++  }
++  if (!first_read_logged_ && pad_handle_ >= 0) {
++    first_read_logged_ = true;
++    REXLOG_INFO("PS5 pad first read: result 0x{:08X}, buttons 0x{:08X}, connected {}, active {}",
++                uint32_t(read_result), data.buttons, int(data.connected), is_active());
++  }
++  if (read_result == 0) {
++    if (data.buttons && !first_button_logged_) {
++      first_button_logged_ = true;
++      REXLOG_INFO("PS5 pad first button: 0x{:08X} (connected byte {})", data.buttons,
++                  int(data.connected));
++    }
++    const uint32_t b = data.buttons;
++    // Diagnostics: L3 + R3 + touch pad click together start a ten-second
++    // sampling profile (rex/thread/thread_dump_ps5.h).
++    constexpr uint32_t kProfileChord = kPadL3 | kPadR3 | kPadTouchPad;
++    const bool chord = (b & kProfileChord) == kProfileChord;
++    if (chord && !profile_chord_held_) {
++      REXLOG_INFO("PS5 pad: profile requested (L3 + R3 + touch pad)");
++      rex::thread::ps5::RequestProfile();
++    }
++    profile_chord_held_ = chord;
++    if (b & kPadUp) buttons |= X_INPUT_GAMEPAD_DPAD_UP;
++    if (b & kPadDown) buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
++    if (b & kPadLeft) buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
++    if (b & kPadRight) buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
++    if (b & kPadOptions) buttons |= X_INPUT_GAMEPAD_START;
++    if (b & kPadTouchPad) buttons |= X_INPUT_GAMEPAD_BACK;
++    if (b & kPadL3) buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
++    if (b & kPadR3) buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
++    if (b & kPadL1) buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
++    if (b & kPadR1) buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
++    if (b & kPadCross) buttons |= X_INPUT_GAMEPAD_A;
++    if (b & kPadCircle) buttons |= X_INPUT_GAMEPAD_B;
++    if (b & kPadSquare) buttons |= X_INPUT_GAMEPAD_X;
++    if (b & kPadTriangle) buttons |= X_INPUT_GAMEPAD_Y;
++    left_trigger = data.analog_l2 ? data.analog_l2 : ((b & kPadL2) ? 255 : 0);
++    right_trigger = data.analog_r2 ? data.analog_r2 : ((b & kPadR2) ? 255 : 0);
++    thumbs[0] = ScaleAxis(data.left_stick_x, false);
++    thumbs[1] = ScaleAxis(data.left_stick_y, true);
++    thumbs[2] = ScaleAxis(data.right_stick_x, false);
++    thumbs[3] = ScaleAxis(data.right_stick_y, true);
++  }
++
++  // The packet number tells the guest whether anything changed.
++  if (buttons != last_buttons_ || left_trigger != last_left_trigger_ ||
++      right_trigger != last_right_trigger_ || std::memcmp(thumbs, last_thumbs_, sizeof(thumbs))) {
++    ++packet_number_;
++    last_buttons_ = buttons;
++    last_left_trigger_ = left_trigger;
++    last_right_trigger_ = right_trigger;
++    std::memcpy(last_thumbs_, thumbs, sizeof(thumbs));
++  }
++
++  if (out_state) {
++    out_state->packet_number = packet_number_;
++    out_state->gamepad.buttons = buttons;
++    out_state->gamepad.left_trigger = left_trigger;
++    out_state->gamepad.right_trigger = right_trigger;
++    out_state->gamepad.thumb_lx = thumbs[0];
++    out_state->gamepad.thumb_ly = thumbs[1];
++    out_state->gamepad.thumb_rx = thumbs[2];
++    out_state->gamepad.thumb_ry = thumbs[3];
++  }
++  return X_ERROR_SUCCESS;
++}
++
++X_RESULT PS5InputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) {
++  if (id != kPs5Pad) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (vibration && pad_handle_ >= 0 && vibration_mode_set_) {
++    // XInput's left motor is the heavy one, as the pad's large motor is.
++    PadVibrationParam param;
++    param.large_motor = uint8_t(uint16_t(vibration->left_motor_speed) >> 8);
++    param.small_motor = uint8_t(uint16_t(vibration->right_motor_speed) >> 8);
++    scePadSetVibration(pad_handle_, &param);
++  }
++  return X_ERROR_SUCCESS;
++}
++
++X_RESULT PS5InputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
++                                            X_INPUT_KEYSTROKE* out_keystroke) {
++  (void)flags;
++  (void)out_keystroke;
++  if (id != kPs5Pad) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  return X_ERROR_EMPTY;
++}
++
++}  // namespace rex::input::ps5
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index 984b97d..0c87651 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -67,3 +67,10 @@ list(TRANSFORM REXKERNEL_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+ target_sources(rexruntime PRIVATE ${REXKERNEL_SOURCES})
+ 
+ target_link_libraries(rexruntime PRIVATE o1heap rexcore rexfilesystem rexui rexaudio rexinput imgui)
++if(PS5)
++    # A static rexruntime does not carry the objects of the OBJECT libraries it
++    # links privately; put them in the archive so the title links one runtime.
++    foreach(_objlib rexcore rexfilesystem rexui rexaudio rexinput imgui)
++        target_sources(rexruntime PRIVATE $<TARGET_OBJECTS:${_objlib}>)
++    endforeach()
++endif()
+diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
+index 58e36a4..8951295 100644
+--- a/src/kernel/xam/xam_net.cpp
++++ b/src/kernel/xam/xam_net.cpp
+@@ -37,7 +37,7 @@
+ // NOTE: must be included last as it expects windows.h to already be included.
+ #define _WINSOCK_DEPRECATED_NO_WARNINGS  // inet_addr
+ #include <winsock2.h>                    // NOLINT(build/include_order)
+-#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+ #include <netinet/ip.h>
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+index 57fd161..535d0fe 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -226,7 +226,7 @@ u32 NtSuspendThread_entry(u32 handle, mapped_u32 suspend_count_ptr) {
+     }
+ 
+     REXKRNL_TRACE("[NtSuspendThread] handle={:08X} thread={}", uint32_t(handle), thread->name());
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
+     auto* current_thread = XThread::GetCurrentThread();
+     bool is_self_suspend = current_thread && current_thread == thread.get();
+     if (is_self_suspend) {
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index fc46d86..67de189 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -48,7 +48,12 @@ set(REXSYSTEM_SOURCES
+     xex_module.cpp
+ )
+ 
+-add_library(rexruntime SHARED ${REXSYSTEM_SOURCES})
++if(PS5)
++    # No dynamic loading of title modules on PS5: one static runtime.
++    add_library(rexruntime STATIC ${REXSYSTEM_SOURCES})
++else()
++    add_library(rexruntime SHARED ${REXSYSTEM_SOURCES})
++endif()
+ add_library(rex::runtime ALIAS rexruntime)
+ add_library(rex::system ALIAS rexruntime)
+ add_library(rex::kernel ALIAS rexruntime)
+@@ -83,7 +88,7 @@ target_link_libraries(rexruntime
+         fmt::fmt
+         spdlog::spdlog
+         tomlplusplus
+-        SDL3::SDL3
++        $<$<NOT:$<BOOL:${PS5}>>:SDL3::SDL3>
+     PRIVATE
+         aes128
+         mspack
+diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
+index 754fa13..a53f040 100644
+--- a/src/system/gpu_plugin_loader.cpp
++++ b/src/system/gpu_plugin_loader.cpp
+@@ -54,6 +54,40 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
+ 
+ }  // namespace
+ 
++#if REX_PLATFORM_PS5
++}  // namespace rex::system
++
++// The Xenos plugin is linked into the title: nothing can be loaded at run time.
++extern "C" uint32_t rex_gpu_abi_version(void);
++extern "C" rex::system::IGraphicsSystem* rex_gpu_create(uint32_t abi_version,
++                                                        const rex::system::GpuCreateInfo* info);
++
++namespace rex::system {
++
++std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
++  if (name != "xenos") {
++    REXSYS_ERROR("GPU plugin '{}' is not linked into this title (only 'xenos' is)", name);
++    return nullptr;
++  }
++  if (rex_gpu_abi_version() != kGpuPluginAbiVersion) {
++    REXSYS_ERROR("Linked GPU plugin has ABI version {}, host expects {}", rex_gpu_abi_version(),
++                 kGpuPluginAbiVersion);
++    return nullptr;
++  }
++  std::string backend_str(backend);
++  GpuCreateInfo info{};
++  info.struct_size = sizeof(GpuCreateInfo);
++  info.backend = backend_str.c_str();
++  IGraphicsSystem* graphics_system = rex_gpu_create(kGpuPluginAbiVersion, &info);
++  if (!graphics_system) {
++    REXSYS_ERROR("Linked GPU plugin returned no graphics system (backend '{}')", backend_str);
++    return nullptr;
++  }
++  return std::unique_ptr<IGraphicsSystem>(graphics_system);
++}
++
++#else  // !REX_PLATFORM_PS5
++
+ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
+   auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);
+   if (!std::filesystem::exists(path)) {
+@@ -102,4 +136,6 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
+   return std::unique_ptr<IGraphicsSystem>(graphics_system);
+ }
+ 
++#endif  // REX_PLATFORM_PS5
++
+ }  // namespace rex::system
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index 76cc877..84001fc 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -33,6 +33,10 @@
+ // TODO(benvanik): move xbox.h out
+ #include <rex/system/xtypes.h>
+ 
++#if REX_PLATFORM_PS5
++#include <ps5platform/shm.h>
++#endif
++
+ REXCVAR_DEFINE_BOOL(protect_zero, true, "Memory", "Protect the zero page from reads and writes")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+@@ -157,6 +161,25 @@ bool Memory::Initialize() {
+     return false;
+   }
+   mapping_base_ = views_.all_views[0];
++#elif REX_PLATFORM_PS5
++  // Views can only be placed at fixed addresses inside a reserved virtual
++  // range, so reserve the whole arena (4 GiB virtual + the physical view)
++  // first and carve the views into it.
++  {
++    void* reserved_base = nullptr;
++    // Must cover the last entry of map_info (the raw physical view).
++    const size_t arena_size = static_cast<size_t>(0x120000000ull);
++    int reserve_result = ps5_vrange_reserve(
++        arena_size, reinterpret_cast<void*>(0x1000000000ull), 0x10000, &reserved_base);
++    if (reserve_result != 0 || !reserved_base ||
++        MapViews(reinterpret_cast<uint8_t*>(reserved_base))) {
++      REXSYS_ERROR("Unable to reserve and map the guest arena (0x{:08X}).",
++                   uint32_t(reserve_result));
++      assert_always();
++      return false;
++    }
++    mapping_base_ = reinterpret_cast<uint8_t*>(reserved_base);
++  }
+ #else
+   // Attempt to create our views. This may fail at the first address
+   // we pick, so try a few times.
+@@ -2100,6 +2123,7 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
+                                                : rex::memory::PageAccess::kReadOnly;
+   uint8_t* protect_base = membase_ + heap_base_;
+   uint32_t protect_system_page_first = UINT32_MAX;
++  uint32_t protect_system_page_last = 0;
+   auto global_lock = global_critical_region_.Acquire();
+   for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
+     // Check if need to enable callbacks for the page and raise its protection.
+@@ -2157,18 +2181,32 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
+       if (protect_system_page_first == UINT32_MAX) {
+         protect_system_page_first = i;
+       }
++      protect_system_page_last = i;
+     } else {
+-      if (protect_system_page_first != UINT32_MAX) {
+-        rex::memory::Protect(protect_base + protect_system_page_first * system_page_size_,
+-                             (i - protect_system_page_first) * system_page_size_, protect_access);
++      // One protection change costs the same for a page as for a megabyte on
++      // some hosts (tens of microseconds on PS5), so a run is not ended by a
++      // page that is read-only already - one watched before, or one the guest
++      // made read-only - only by one that must stay as it is: inaccessible, or
++      // (data providers) not known to be at least as strict.
++      const bool bridge =
++          !enable_data_providers &&
++          current_page_access != rex::memory::PageAccess::kNoAccess &&
++          (current_page_access == rex::memory::PageAccess::kReadOnly ||
++           (page_flags_block.notify_on_invalidation & page_flags_bit) != 0);
++      if (!bridge && protect_system_page_first != UINT32_MAX) {
++        rex::memory::Protect(
++            protect_base + protect_system_page_first * system_page_size_,
++            (protect_system_page_last + 1 - protect_system_page_first) * system_page_size_,
++            protect_access);
+         protect_system_page_first = UINT32_MAX;
+       }
+     }
+   }
+   if (protect_system_page_first != UINT32_MAX) {
+-    rex::memory::Protect(protect_base + protect_system_page_first * system_page_size_,
+-                         (system_page_last + 1 - protect_system_page_first) * system_page_size_,
+-                         protect_access);
++    rex::memory::Protect(
++        protect_base + protect_system_page_first * system_page_size_,
++        (protect_system_page_last + 1 - protect_system_page_first) * system_page_size_,
++        protect_access);
+   }
+ }
+ 
+@@ -2282,35 +2320,40 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
+   if (unprotect) {
+     uint8_t* protect_base = membase_ + heap_base_;
+     uint32_t unprotect_system_page_first = UINT32_MAX;
++    uint32_t unprotect_system_page_last = 0;
+     for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
+-      // Check if need to allow writing to this page.
+-      bool unprotect_page =
++      // Check if need to allow writing to this page. A page the guest sees as
++      // writable that is not watched is writable already, so it does not end
++      // a run (see EnableAccessCallbacks: fewer, longer protection changes);
++      // a page the guest must not write does.
++      uint32_t guest_page_number =
++          rex::sat_sub(i * system_page_size_, host_address_offset()) >> page_size_shift_;
++      const bool guest_writable =
++          guest_page_number < page_table_.size() &&
++          ToPageAccess(page_table_[guest_page_number].current_protect) ==
++              rex::memory::PageAccess::kReadWrite;
++      const bool watched =
+           (system_page_flags_[i >> 6].notify_on_invalidation & (uint64_t(1) << (i & 63))) != 0;
+-      if (unprotect_page) {
+-        uint32_t guest_page_number =
+-            rex::sat_sub(i * system_page_size_, host_address_offset()) >> page_size_shift_;
+-        if (ToPageAccess(page_table_[guest_page_number].current_protect) !=
+-            rex::memory::PageAccess::kReadWrite) {
+-          unprotect_page = false;
+-        }
+-      }
+-      if (unprotect_page) {
+-        if (unprotect_system_page_first == UINT32_MAX) {
+-          unprotect_system_page_first = i;
+-        }
+-      } else {
+-        if (unprotect_system_page_first != UINT32_MAX) {
+-          rex::memory::Protect(protect_base + unprotect_system_page_first * system_page_size_,
+-                               (i - unprotect_system_page_first) * system_page_size_,
+-                               rex::memory::PageAccess::kReadWrite);
+-          unprotect_system_page_first = UINT32_MAX;
++      if (guest_writable) {
++        if (watched) {
++          if (unprotect_system_page_first == UINT32_MAX) {
++            unprotect_system_page_first = i;
++          }
++          unprotect_system_page_last = i;
+         }
++      } else if (unprotect_system_page_first != UINT32_MAX) {
++        rex::memory::Protect(
++            protect_base + unprotect_system_page_first * system_page_size_,
++            (unprotect_system_page_last + 1 - unprotect_system_page_first) * system_page_size_,
++            rex::memory::PageAccess::kReadWrite);
++        unprotect_system_page_first = UINT32_MAX;
+       }
+     }
+     if (unprotect_system_page_first != UINT32_MAX) {
+-      rex::memory::Protect(protect_base + unprotect_system_page_first * system_page_size_,
+-                           (system_page_last + 1 - unprotect_system_page_first) * system_page_size_,
+-                           rex::memory::PageAccess::kReadWrite);
++      rex::memory::Protect(
++          protect_base + unprotect_system_page_first * system_page_size_,
++          (unprotect_system_page_last + 1 - unprotect_system_page_first) * system_page_size_,
++          rex::memory::PageAccess::kReadWrite);
+     }
+   }
+ 
+diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
+index 77bce25..1296385 100644
+--- a/src/system/xthread.cpp
++++ b/src/system/xthread.cpp
+@@ -938,7 +938,7 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
+     *out_suspend_count = previous_suspend_count;
+   }
+   return thread_->Resume(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+-#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
+   bool should_resume_host = false;
+   {
+     std::lock_guard<std::mutex> lock(suspend_mutex_);
+@@ -986,7 +986,7 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
+   return thread_->Suspend(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+ }
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5
+ uint32_t XThread::SelfSuspend() {
+   auto guest_thread = guest_object<X_KTHREAD>();
+   std::unique_lock<std::mutex> lock(suspend_mutex_);
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 5bd3dc5..f60f5e9 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -12,13 +12,22 @@ set(REXUI_CORE_SOURCES
+     menu_item.cpp
+     presenter.cpp
+     renderdoc_api.cpp
+-    sdl_virtual_key.cpp
+     window.cpp
+-    window_sdl.cpp
+     windowed_app.cpp
+     windowed_app_context.cpp
+-    windowed_app_context_sdl.cpp
+ )
++if(PS5)
++    list(APPEND REXUI_CORE_SOURCES
++        window_ps5.cpp
++        windowed_app_context_ps5.cpp
++    )
++else()
++    list(APPEND REXUI_CORE_SOURCES
++        sdl_virtual_key.cpp
++        window_sdl.cpp
++        windowed_app_context_sdl.cpp
++    )
++endif()
+ 
+ # Optional overlay dialogs
+ set(REXUI_OVERLAY_SOURCES
+@@ -64,7 +73,9 @@ if(REXGLUE_USE_D3D12)
+ endif()
+ 
+ # Platform-specific sources (windowing itself is SDL3, platform-independent)
+-if(WIN32)
++if(PS5)
++    set(REXUI_PLATFORM_SOURCES)
++elseif(WIN32)
+     set(REXUI_PLATFORM_SOURCES
+         surface_win.cpp
+     )
+@@ -112,8 +123,10 @@ target_link_libraries(rexui PUBLIC
+     rexcore
+     renderdoc
+     imgui::imgui
+-    SDL3::SDL3
+ )
++if(NOT PS5)
++    target_link_libraries(rexui PUBLIC SDL3::SDL3)
++endif()
+ target_link_libraries(rexui PRIVATE utf8cpp)
+ 
+ if(REXGLUE_FIDELITYFX_SOURCE_DIR AND EXISTS "${REXGLUE_FIDELITYFX_SOURCE_DIR}/sdk/include")
+@@ -146,7 +159,9 @@ if(REXGLUE_USE_VULKAN)
+ endif()
+ 
+ # Platform-specific dependencies
+-if(UNIX AND NOT APPLE)
++if(PS5)
++    # Display output goes through VK_KHR_display; no window system libraries.
++elseif(UNIX AND NOT APPLE)
+     find_package(PkgConfig REQUIRED)
+     pkg_check_modules(X11_XCB REQUIRED x11-xcb)
+     # Required, not optional: vulkan/api.h pulls in <wayland-client.h> on every
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index b94fe9e..f2e7898 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -26,7 +26,11 @@
+ #include <rex/ui/overlay/debug_overlay.h>
+ #include <rex/ui/overlay/settings_overlay.h>
+ #include <rex/audio/audio_system.h>
++#if REX_PLATFORM_PS5
++#include <rex/audio/ps5/ps5_audio_system.h>
++#else
+ #include <rex/audio/sdl/sdl_audio_system.h>
++#endif
+ #include <rex/input/input_system.h>
+ #include <rex/kernel/init.h>
+ #include <rex/string/numeric.h>
+@@ -307,7 +311,11 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+ 
+ bool ReXApp::SetupPresentation() {
+   config_.gpu_plugin = REXCVAR_GET(gpu_plugin);
++#if REX_PLATFORM_PS5
++  config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::ps5::PS5AudioSystem);
++#else
+   config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::sdl::SDLAudioSystem);
++#endif
+   config_.input_factory = REX_INPUT_BACKEND(rex::input::CreateDefaultInputSystem);
+   config_.kernel_init = rex::kernel::InitializeKernel;
+ 
+diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
+index 914b311..7b699df 100644
+--- a/src/ui/vulkan/vulkan_instance.cpp
++++ b/src/ui/vulkan/vulkan_instance.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <cstring>
+ #include <sstream>
+ #include <string>
+ #include <unordered_map>
+@@ -27,10 +28,54 @@
+ 
+ REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, true, "UI/Vulkan", "Log Vulkan debug messages");
+ 
++#if REX_PLATFORM_PS5
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance,
++                                                                              const char* pName)
++    __attribute__((weak));
++#endif
++
+ namespace rex {
+ namespace ui {
+ namespace vulkan {
+ 
++#if REX_PLATFORM_PS5
++namespace {
++
++// A driver has no layers to report; the loader normally answers this.
++VKAPI_ATTR VkResult VKAPI_CALL Ps5EnumerateInstanceLayerProperties(uint32_t* property_count,
++                                                                   VkLayerProperties* properties) {
++  (void)properties;
++  if (property_count) {
++    *property_count = 0;
++  }
++  return VK_SUCCESS;
++}
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Ps5GetInstanceProcAddr(VkInstance instance,
++                                                                const char* name) {
++  if (!name) {
++    return nullptr;
++  }
++  PFN_vkVoidFunction function = vk_icdGetInstanceProcAddr(instance, name);
++  if (function) {
++    return function;
++  }
++  if (!std::strcmp(name, "vkEnumerateInstanceLayerProperties")) {
++    return reinterpret_cast<PFN_vkVoidFunction>(Ps5EnumerateInstanceLayerProperties);
++  }
++  // Core names the driver may only know by their extension spelling.
++  if (!std::strcmp(name, "vkGetPhysicalDeviceProperties2")) {
++    return vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR");
++  }
++  if (!std::strcmp(name, "vkGetPhysicalDeviceFeatures2")) {
++    return vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR");
++  }
++  return nullptr;
++}
++
++}  // namespace
++#endif
++
+ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+                                                        const bool try_enable_validation) {
+   std::unique_ptr<VulkanInstance> vulkan_instance(new VulkanInstance());
+@@ -74,6 +119,16 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     }
+     return nullptr;
+   }
++#elif REX_PLATFORM_PS5
++  // RADV is linked into the title; there is no loader. vkDestroyInstance is
++  // an instance-level entry point for a driver and is fetched once the
++  // instance exists.
++  if (!vk_icdGetInstanceProcAddr) {
++    REXLOG_ERROR("The Vulkan driver (RADV) is not linked into this executable");
++    return nullptr;
++  }
++  loader_loaded = true;
++  ifn.vkGetInstanceProcAddr = Ps5GetInstanceProcAddr;
+ #else
+   loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
+   if (!loader_loaded) {
+@@ -82,11 +137,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   }
+ #endif
+ 
++#if !REX_PLATFORM_PS5
+ #define XE_VULKAN_LOAD_LOADER_FUNCTION(name) \
+   functions_loaded &= (ifn.name = vulkan_instance->loader_.GetSymbol<PFN_##name>(#name)) != nullptr;
+   XE_VULKAN_LOAD_LOADER_FUNCTION(vkGetInstanceProcAddr);
+   XE_VULKAN_LOAD_LOADER_FUNCTION(vkDestroyInstance);
+ #undef XE_VULKAN_LOAD_LOADER_FUNCTION
++#endif
+   if (!functions_loaded) {
+     REXLOG_ERROR("Failed to get Vulkan loader function pointers");
+     return nullptr;
+@@ -140,6 +197,9 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   if (with_surface) {
+     // #1.
+     requested_extensions.emplace("VK_KHR_surface", &vulkan_instance->extensions_.ext_KHR_surface);
++#if REX_PLATFORM_PS5
++    requested_extensions.emplace("VK_KHR_display", &vulkan_instance->extensions_.ext_KHR_display);
++#endif
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+     // #6.
+     requested_extensions.emplace("VK_KHR_xcb_surface",
+@@ -386,6 +446,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ 
+   // Load instance functions.
+ 
++#if REX_PLATFORM_PS5
++  functions_loaded &= (ifn.vkDestroyInstance = PFN_vkDestroyInstance(ifn.vkGetInstanceProcAddr(
++                           vulkan_instance->instance_, "vkDestroyInstance"))) != nullptr;
++#endif
++
+ #define XE_UI_VULKAN_FUNCTION(name)                                                            \
+   functions_loaded &=                                                                          \
+       (ifn.name = PFN_##name(ifn.vkGetInstanceProcAddr(vulkan_instance->instance_, #name))) != \
+@@ -441,6 +506,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   if (vulkan_instance->extensions_.ext_KHR_surface) {
+ #include <rex/ui/vulkan/functions/instance_khr_surface.inc>
+   }
++#if REX_PLATFORM_PS5
++  if (vulkan_instance->extensions_.ext_KHR_display) {
++#include <rex/ui/vulkan/functions/instance_khr_display.inc>
++  }
++#endif
+   if (vulkan_instance->extensions_.ext_EXT_debug_utils) {
+ #include <rex/ui/vulkan/functions/instance_ext_debug_utils.inc>
+   }
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index 23645ef..9f35ffe 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -45,6 +45,9 @@
+ #if REX_PLATFORM_MAC
+ #include <rex/ui/surface_mac.h>
+ #endif
++#if REX_PLATFORM_PS5
++#include <rex/ui/surface_ps5.h>
++#endif
+ 
+ REXCVAR_DEFINE_BOOL(present_render_pass_clear, true, "UI/Presenter",
+                     "Clear render pass during presentation");
+@@ -417,6 +420,108 @@ bool VulkanPresenter::DispatchTemporalUpscaler(VkCommandBuffer command_buffer, V
+ }
+ #endif
+ 
++#if REX_PLATFORM_PS5
++namespace {
++
++// Presents on the console's display: the first display, the mode matching the
++// surface size the window reported (falling back to the first mode), and a
++// plane that is free or already bound to that display.
++VkResult CreatePs5DisplaySurface(const VulkanInstance::Functions& ifn, VkInstance instance,
++                                 VkPhysicalDevice physical_device, uint32_t preferred_width,
++                                 uint32_t preferred_height, VkSurfaceKHR* surface_out) {
++  if (!ifn.vkGetPhysicalDeviceDisplayPropertiesKHR ||
++      !ifn.vkGetPhysicalDeviceDisplayPlanePropertiesKHR || !ifn.vkGetDisplayModePropertiesKHR ||
++      !ifn.vkCreateDisplayPlaneSurfaceKHR) {
++    return VK_ERROR_EXTENSION_NOT_PRESENT;
++  }
++
++  uint32_t display_count = 0;
++  VkResult result =
++      ifn.vkGetPhysicalDeviceDisplayPropertiesKHR(physical_device, &display_count, nullptr);
++  if (result != VK_SUCCESS || !display_count) {
++    REXLOG_ERROR("VulkanPresenter: No displays reported by the driver");
++    return VK_ERROR_INITIALIZATION_FAILED;
++  }
++  std::vector<VkDisplayPropertiesKHR> displays(display_count);
++  result = ifn.vkGetPhysicalDeviceDisplayPropertiesKHR(physical_device, &display_count,
++                                                       displays.data());
++  if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
++    return result;
++  }
++
++  uint32_t plane_count = 0;
++  result = ifn.vkGetPhysicalDeviceDisplayPlanePropertiesKHR(physical_device, &plane_count, nullptr);
++  if (result != VK_SUCCESS || !plane_count) {
++    REXLOG_ERROR("VulkanPresenter: No display planes reported by the driver");
++    return VK_ERROR_INITIALIZATION_FAILED;
++  }
++  std::vector<VkDisplayPlanePropertiesKHR> planes(plane_count);
++  result = ifn.vkGetPhysicalDeviceDisplayPlanePropertiesKHR(physical_device, &plane_count,
++                                                            planes.data());
++  if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
++    return result;
++  }
++
++  VkDisplayKHR chosen_display = VK_NULL_HANDLE;
++  VkDisplayModeKHR chosen_mode = VK_NULL_HANDLE;
++  VkExtent2D chosen_extent = {preferred_width, preferred_height};
++  for (uint32_t i = 0; i < display_count && chosen_mode == VK_NULL_HANDLE; ++i) {
++    uint32_t mode_count = 0;
++    if (ifn.vkGetDisplayModePropertiesKHR(physical_device, displays[i].display, &mode_count,
++                                          nullptr) != VK_SUCCESS ||
++        !mode_count) {
++      continue;
++    }
++    std::vector<VkDisplayModePropertiesKHR> modes(mode_count);
++    VkResult modes_result = ifn.vkGetDisplayModePropertiesKHR(
++        physical_device, displays[i].display, &mode_count, modes.data());
++    if (modes_result != VK_SUCCESS && modes_result != VK_INCOMPLETE) {
++      continue;
++    }
++    chosen_display = displays[i].display;
++    chosen_mode = modes[0].displayMode;
++    chosen_extent = modes[0].parameters.visibleRegion;
++    for (uint32_t m = 0; m < mode_count; ++m) {
++      const VkExtent2D& region = modes[m].parameters.visibleRegion;
++      REXLOG_INFO("VulkanPresenter: display mode {}: {}x{} @ {} mHz", m, region.width,
++                  region.height, modes[m].parameters.refreshRate);
++      if (region.width == preferred_width && region.height == preferred_height) {
++        chosen_mode = modes[m].displayMode;
++        chosen_extent = region;
++        break;
++      }
++    }
++  }
++  if (chosen_mode == VK_NULL_HANDLE) {
++    REXLOG_ERROR("VulkanPresenter: No usable display mode");
++    return VK_ERROR_INITIALIZATION_FAILED;
++  }
++
++  uint32_t chosen_plane = 0;
++  for (uint32_t i = 0; i < plane_count; ++i) {
++    if (planes[i].currentDisplay == VK_NULL_HANDLE || planes[i].currentDisplay == chosen_display) {
++      chosen_plane = i;
++      break;
++    }
++  }
++
++  VkDisplaySurfaceCreateInfoKHR surface_create_info = {};
++  surface_create_info.sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR;
++  surface_create_info.displayMode = chosen_mode;
++  surface_create_info.planeIndex = chosen_plane;
++  surface_create_info.planeStackIndex = planes[chosen_plane].currentStackIndex;
++  surface_create_info.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++  surface_create_info.globalAlpha = 1.0f;
++  surface_create_info.alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
++  surface_create_info.imageExtent = chosen_extent;
++  REXLOG_INFO("VulkanPresenter: presenting to the display at {}x{}", chosen_extent.width,
++              chosen_extent.height);
++  return ifn.vkCreateDisplayPlaneSurfaceKHR(instance, &surface_create_info, nullptr, surface_out);
++}
++
++}  // namespace
++#endif  // REX_PLATFORM_PS5
++
+ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+     const VulkanInstance::Extensions& instance_extensions) {
+   if (!instance_extensions.ext_KHR_surface) {
+@@ -445,6 +550,11 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+   if (instance_extensions.ext_EXT_metal_surface) {
+     type_flags |= Surface::kTypeFlag_CAMetalLayer;
+   }
++#endif
++#if REX_PLATFORM_PS5
++  if (instance_extensions.ext_KHR_display) {
++    type_flags |= Surface::kTypeFlag_Ps5Display;
++  }
+ #endif
+   return type_flags;
+ }
+@@ -857,6 +967,13 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+         vulkan_surface_create_result = ifn.vkCreateMetalSurfaceEXT(
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+       } break;
++#endif
++#if REX_PLATFORM_PS5
++      case Surface::kTypeIndex_Ps5Display: {
++        vulkan_surface_create_result = CreatePs5DisplaySurface(
++            ifn, instance, vulkan_device_->physical_device(), new_surface_width,
++            new_surface_height, &paint_context_.vulkan_surface);
++      } break;
+ #endif
+       default:
+         assert_unhandled_case(surface_type);
+diff --git a/src/ui/window_ps5.cpp b/src/ui/window_ps5.cpp
+new file mode 100644
+index 0000000..0dc0900
+--- /dev/null
++++ b/src/ui/window_ps5.cpp
+@@ -0,0 +1,81 @@
++/**
++ * ReXGlue runtime - the PlayStation 5 "window": the whole display.
++ *
++ * Opening it reports the display size and focus once; nothing resizes,
++ * minimizes or loses focus afterwards. Painting is requested by the
++ * presenter and delivered on the UI thread.
++ */
++
++#include <rex/ui/window_ps5.h>
++
++#include <rex/cvar.h>
++#include <rex/logging.h>
++#include <rex/ui/surface_ps5.h>
++
++REXCVAR_DEFINE_INT32(ps5_display_width, 3840, "PS5",
++                     "Display mode width requested from the console's video output");
++REXCVAR_DEFINE_INT32(ps5_display_height, 2160, "PS5",
++                     "Display mode height requested from the console's video output");
++
++namespace rex::ui {
++
++std::unique_ptr<Window> Window::Create(WindowedAppContext& app_context,
++                                       const std::string_view title, uint32_t desired_logical_width,
++                                       uint32_t desired_logical_height) {
++  return std::make_unique<WindowPS5>(app_context, title, desired_logical_width,
++                                     desired_logical_height);
++}
++
++WindowPS5::WindowPS5(WindowedAppContext& app_context, const std::string_view title,
++                     uint32_t desired_logical_width, uint32_t desired_logical_height)
++    : Window(app_context, title, desired_logical_width, desired_logical_height) {}
++
++WindowPS5::~WindowPS5() {
++  EnterDestructor();
++  if (open_) {
++    ps5_app_context().SetWindow(nullptr);
++    open_ = false;
++  }
++}
++
++bool WindowPS5::OpenImpl() {
++  open_ = true;
++  ps5_app_context().SetWindow(this);
++  WindowDestructionReceiver destruction_receiver(this);
++  OnActualSizeUpdate(uint32_t(REXCVAR_GET(ps5_display_width)),
++                     uint32_t(REXCVAR_GET(ps5_display_height)),
++                     destruction_receiver);
++  if (destruction_receiver.IsWindowDestroyed()) {
++    return true;
++  }
++  OnFocusUpdate(true, destruction_receiver);
++  return true;
++}
++
++void WindowPS5::RequestCloseImpl() {
++  WindowDestructionReceiver destruction_receiver(this);
++  OnBeforeClose(destruction_receiver);
++  if (destruction_receiver.IsWindowDestroyed()) {
++    return;
++  }
++  ps5_app_context().SetWindow(nullptr);
++  open_ = false;
++  OnAfterClose();
++}
++
++std::unique_ptr<Surface> WindowPS5::CreateSurfaceImpl(Surface::TypeFlags allowed_types) {
++  if (!open_ || !(allowed_types & Surface::kTypeFlag_Ps5Display)) {
++    return nullptr;
++  }
++  return std::make_unique<Ps5DisplaySurface>(GetActualPhysicalWidth(), GetActualPhysicalHeight());
++}
++
++void WindowPS5::RequestPaintImpl() {
++  ps5_app_context().RequestPaint();
++}
++
++void WindowPS5::HandlePaintEvent() {
++  OnPaint();
++}
++
++}  // namespace rex::ui
+diff --git a/src/ui/windowed_app_context_ps5.cpp b/src/ui/windowed_app_context_ps5.cpp
+new file mode 100644
+index 0000000..319f3ef
+--- /dev/null
++++ b/src/ui/windowed_app_context_ps5.cpp
+@@ -0,0 +1,65 @@
++/**
++ * ReXGlue runtime - PlayStation 5 UI loop.
++ */
++
++#include <rex/ui/windowed_app_context_ps5.h>
++
++#include <cstdlib>
++
++#include <rex/ui/window_ps5.h>
++
++namespace rex::ui {
++
++PS5WindowedAppContext::~PS5WindowedAppContext() {
++  // Same shutdown contract as the other platforms: leftover functions run
++  // before the loop machinery goes away.
++  ExecutePendingFunctionsFromUIThread();
++}
++
++void PS5WindowedAppContext::NotifyUILoopOfPendingFunctions() {
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    functions_pending_ = true;
++  }
++  wake_.notify_one();
++}
++
++void PS5WindowedAppContext::PlatformQuitFromUIThread() {
++  // RunMainMessageLoop re-checks HasQuitFromUIThread after every wakeup.
++  NotifyUILoopOfPendingFunctions();
++}
++
++void PS5WindowedAppContext::RequestPaint() {
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    paint_pending_ = true;
++  }
++  wake_.notify_one();
++}
++
++int PS5WindowedAppContext::RunMainMessageLoop() {
++  while (!HasQuitFromUIThread()) {
++    bool run_functions;
++    bool paint;
++    {
++      std::unique_lock<std::mutex> lock(mutex_);
++      wake_.wait(lock, [this] { return functions_pending_ || paint_pending_; });
++      run_functions = functions_pending_;
++      paint = paint_pending_;
++      functions_pending_ = false;
++      paint_pending_ = false;
++    }
++    if (run_functions) {
++      ExecutePendingFunctionsFromUIThread();
++      if (HasQuitFromUIThread()) {
++        break;
++      }
++    }
++    if (paint && window_) {
++      window_->HandlePaintEvent();
++    }
++  }
++  return EXIT_SUCCESS;
++}
++
++}  // namespace rex::ui
+diff --git a/src/ui/windowed_app_main_ps5.cpp b/src/ui/windowed_app_main_ps5.cpp
+new file mode 100644
+index 0000000..181f6ef
+--- /dev/null
++++ b/src/ui/windowed_app_main_ps5.cpp
+@@ -0,0 +1,138 @@
++/**
++ * ReXGlue runtime - PlayStation 5 entry point.
++ *
++ * A title is started by the system shell with no useful arguments, so
++ * configuration comes from an optional argument file beside the executable
++ * (one argument per line, '#' starts a comment) followed by whatever argv
++ * holds. stdout and stderr go nowhere on a console; they are redirected to a
++ * log file under /data so early failures leave a trace, and the working
++ * directory moves there too.
++ */
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <fstream>
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <rex/cvar.h>
++#include <rex/logging.h>
++#include <rex/platform.h>
++#include <rex/platform/ps5_sce.h>
++#include <rex/thread/thread_dump_ps5.h>
++#include <rex/ui/windowed_app.h>
++#include <rex/ui/windowed_app_context_ps5.h>
++
++REXCVAR_DEFINE_INT32(ps5_thread_dump_seconds, 0, "PS5",
++                     "Diagnostics for a hang: after this many seconds (and twice more), write every "
++                     "runtime thread's position and stack to /data/rexglue/threads");
++
++namespace {
++
++constexpr const char* kArgumentFile = "/app0/rex_args.txt";
++constexpr const char* kLogDirectory = "/data/rexglue";
++constexpr const char* kStdioLog = "/data/rexglue/stdio.log";
++
++void RedirectStdio() {
++  mkdir(kLogDirectory, 0777);
++  if (std::freopen(kStdioLog, "w", stdout)) {
++    std::setvbuf(stdout, nullptr, _IOLBF, 0);
++  }
++  if (std::freopen(kStdioLog, "a", stderr)) {
++    std::setvbuf(stderr, nullptr, _IONBF, 0);
++  }
++  // Relative paths (the runtime's default "logs" directory among them) must
++  // not resolve inside the read-only package.
++  (void)chdir(kLogDirectory);
++}
++
++std::vector<std::string> ReadArgumentFile() {
++  std::vector<std::string> arguments;
++  std::ifstream file(kArgumentFile);
++  std::string line;
++  while (std::getline(file, line)) {
++    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
++      line.pop_back();
++    }
++    size_t start = line.find_first_not_of(" \t");
++    if (start == std::string::npos || line[start] == '#') {
++      continue;
++    }
++    arguments.push_back(line.substr(start));
++  }
++  return arguments;
++}
++
++int RunWindowedApp(int argc, char** argv) {
++  auto remaining = rex::cvar::Init(argc, argv);
++  rex::cvar::ApplyEnvironment();
++  rex::InitLoggingEarly();
++
++  rex::thread::ps5::RegisterThreadForDump();
++  rex::thread::ps5::StartProfilerService();
++  rex::thread::ps5::StartThreadDumpWatchdog(REXCVAR_GET(ps5_thread_dump_seconds));
++
++  int result;
++  {
++    rex::ui::PS5WindowedAppContext app_context;
++    if (!app_context.Initialize()) {
++      return EXIT_FAILURE;
++    }
++
++    std::unique_ptr<rex::ui::WindowedApp> app = rex::ui::GetWindowedAppCreator()(app_context);
++
++    // Match remaining positional args to the app's expected options.
++    const auto& option_names = app->GetPositionalOptions();
++    std::map<std::string, std::string> parsed;
++    size_t count = std::min(remaining.size(), option_names.size());
++    for (size_t i = 0; i < count; ++i) {
++      parsed[option_names[i]] = remaining[i];
++    }
++    app->SetParsedArguments(std::move(parsed));
++
++    result = app->OnInitialize() ? app_context.RunMainMessageLoop() : EXIT_FAILURE;
++
++    app->InvokeOnDestroy();
++  }
++  return result;
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  RedirectStdio();
++  std::vector<std::string> arguments;
++  arguments.emplace_back(argc > 0 && argv[0] ? argv[0] : "eboot.bin");
++  for (std::string& argument : ReadArgumentFile()) {
++    arguments.push_back(std::move(argument));
++  }
++  for (int i = 1; i < argc; ++i) {
++    if (argv[i]) {
++      arguments.emplace_back(argv[i]);
++    }
++  }
++  std::vector<char*> argument_pointers;
++  argument_pointers.reserve(arguments.size() + 1);
++  for (std::string& argument : arguments) {
++    argument_pointers.push_back(argument.data());
++  }
++  argument_pointers.push_back(nullptr);
++
++  int result = RunWindowedApp(int(arguments.size()), argument_pointers.data());
++
++  std::fflush(nullptr);
++  // Returning from main does not end a title; ask the shell to close it.
++  sceSystemServiceLoadExec("exit", nullptr);
++  return result;
++}
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index f102b56..abbc067 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -41,8 +41,10 @@ set(REQUIRED_SUBMODULES
+     fmt
+     utfcpp
+     imgui
+-    sdl3
+ )
++if(NOT PS5)
++    list(APPEND REQUIRED_SUBMODULES sdl3)
++endif()
+ 
+ if(REXGLUE_USE_VULKAN)
+     list(APPEND REQUIRED_SUBMODULES
+@@ -177,6 +179,10 @@ set(SPDLOG_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+ set(SPDLOG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+ set(SPDLOG_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+ set(SPDLOG_INSTALL ON CACHE BOOL "" FORCE)
++if(PS5)
++    # Declared by the PS5 libc headers, exported by no system module.
++    set(SPDLOG_FWRITE_UNLOCKED OFF CACHE BOOL "" FORCE)
++endif()
+ add_subdirectory(spdlog)
+ target_compile_options(spdlog PRIVATE -w)
+ 
+@@ -244,6 +250,7 @@ target_compile_options(imgui PRIVATE -w)
+ #=============================================================================
+ # SDL3 - Cross-platform media layer
+ #=============================================================================
++if(NOT PS5)
+ set(SDL_INSTALL ON CACHE BOOL "" FORCE)
+ set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+ set(SDL_STATIC ON CACHE BOOL "" FORCE)
+@@ -302,6 +309,7 @@ if(UNIX AND NOT APPLE)
+ endif()
+ 
+ add_subdirectory(sdl3)
++endif()  # NOT PS5
+ 
+ #=============================================================================
+ # DXC API headers (vendored from DirectXShaderCompiler, runtime-loaded)
+@@ -427,6 +435,50 @@ configure_file(
+   COPYONLY
+ )
+ 
++if(PS5)
++    # FFmpeg's vendored config.h has no PS5 branch. Shadow it with one that
++    # starts from the Linux x86_64 configuration and drops what the PS5 libc
++    # lacks; the overlay directory is searched before the FFmpeg tree.
++    file(WRITE "${FFMPEG_OVERLAY_BUILD_DIR}/config.h.in" [=[
++#ifndef REX_FFMPEG_CONFIG_PS5_H
++#define REX_FFMPEG_CONFIG_PS5_H
++#include "config_linux_x86_64.h"
++#undef HAVE_GETAUXVAL
++#define HAVE_GETAUXVAL 0
++#undef HAVE_SYSCTL
++#define HAVE_SYSCTL 0
++#undef HAVE_SCHED_GETAFFINITY
++#define HAVE_SCHED_GETAFFINITY 0
++#undef HAVE_PRCTL
++#define HAVE_PRCTL 0
++#undef HAVE_MALLOC_H
++#define HAVE_MALLOC_H 0
++#undef HAVE_MEMALIGN
++#define HAVE_MEMALIGN 0
++#undef HAVE_LINUX_PERF_EVENT_H
++#define HAVE_LINUX_PERF_EVENT_H 0
++#undef HAVE_GLOB
++#define HAVE_GLOB 0
++#undef HAVE_SYS_RESOURCE_H
++#define HAVE_SYS_RESOURCE_H 0
++#undef HAVE_GETRUSAGE
++#define HAVE_GETRUSAGE 0
++#undef CONFIG_ICONV
++#define CONFIG_ICONV 0
++#undef HAVE_ICONV
++#define HAVE_ICONV 0
++#undef HAVE_SYMVER
++#define HAVE_SYMVER 0
++#undef HAVE_SYMVER_ASM_LABEL
++#define HAVE_SYMVER_ASM_LABEL 0
++#undef HAVE_SYMVER_GNU_ASM
++#define HAVE_SYMVER_GNU_ASM 0
++#endif
++]=])
++    configure_file("${FFMPEG_OVERLAY_BUILD_DIR}/config.h.in"
++                   "${FFMPEG_OVERLAY_BUILD_DIR}/config.h" COPYONLY)
++endif()
++
+ # Common defines for both libraries
+ set(FFMPEG_COMMON_DEFINES
+     HAVE_AV_CONFIG_H
+@@ -553,6 +605,9 @@ if(IS_ARM64)
+     )
+ endif()
+ 
++if(PS5)
++    target_include_directories(libavutil BEFORE PRIVATE "${FFMPEG_OVERLAY_BUILD_DIR}")
++endif()
+ target_include_directories(libavutil
+     PUBLIC
+         $<BUILD_INTERFACE:${FFMPEG_DIR}>
+diff --git a/thirdparty/renderdoc/renderdoc_app.h b/thirdparty/renderdoc/renderdoc_app.h
+index da323e9..3aa28a2 100644
+--- a/thirdparty/renderdoc/renderdoc_app.h
++++ b/thirdparty/renderdoc/renderdoc_app.h
+@@ -30,7 +30,7 @@
+ 
+ #if defined(WIN32) || defined(_WIN32)
+ 	#define RENDERDOC_CC __cdecl
+-#elif defined(__linux__)
++#elif defined(__linux__) || defined(__PROSPERO__)
+ 	#define RENDERDOC_CC
+ #else
+ 	#error "Unknown platform"

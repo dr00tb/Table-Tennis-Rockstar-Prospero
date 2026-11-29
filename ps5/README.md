@@ -1,0 +1,138 @@
+# Table Tennis — PlayStation 5 build (work in progress)
+
+A native PS5 homebrew build of the recompiled game, for a console that can run
+unsigned titles. **Status: it runs on a console.** On a PS5 with a homebrew launcher the game
+starts with picture, sound and controller, and a Training match plays at
+60 frames per second. Little beyond that has been played; see "Known
+problems".
+
+Like the Windows build, nothing from the game is distributed: the game code is
+generated on your machine from your own disc image, and the game data is
+extracted from it into the title folder.
+
+## How it is built
+
+This repository's game runs on the **ReXGlue SDK v0.10.0** runtime (kernel
+emulation, Xenos GPU emulation, XMA audio). The PS5 build is that same runtime
+ported to the console, using its Vulkan backend on a statically linked RADV
+driver:
+
+| Piece | PS5 implementation |
+|---|---|
+| Guest memory | one direct-memory object mapped as several views in a reserved range (`src/core/memory_ps5.cpp`) |
+| Faults, write watches | `SIGSEGV`/`SIGBUS` handlers on the console's FreeBSD signal context |
+| Threads | the runtime's POSIX layer, `SIGUSR1`/`SIGUSR2` for suspend and callbacks |
+| Video | `VK_KHR_display` surface on static RADV, no window system |
+| Audio | `sceAudioOut`, 48 kHz stereo |
+| Input | `scePad` (one DualSense as controller 1, with motor rumble) |
+| GPU backend | linked in statically instead of loaded as a plugin |
+| Entry point | arguments from `/app0/rex_args.txt`, logs under `/data/rexglue` |
+
+The runtime changes are in `sdk-patches/`, applied to the pinned SDK source.
+`src/` is the console host application, `cmake/ps5-toolchain.cmake` the cross
+toolchain, `tools/` the link/package and game-data scripts.
+
+The console toolchain itself (SDK fork with its platform layer, the RADV port,
+the link recipe, the FSELF signer and the `libc.prx` builder) comes from the
+PS5 homebrew projects that
+[UnleashedRecomp-Prospero](https://github.com/Nazky/UnleashedRecomp-Prospero)
+packages. Those are GPL-3.0 and are **not copied here**: the scripts read them
+from a checkout, `research/UnleashedRecomp-Prospero` by default
+(`PS5_TOOLING_ROOT` to override).
+
+## Build
+
+Linux x86_64 with clang 19+, cmake, ninja, meson, git, python3 (with `mako`,
+`ply` and `yaml` for the Mesa build), `glslangValidator`, `rsync`, `wget`,
+`unzip`, `llvm-config`, bison and flex.
+
+```sh
+git clone -b prospero https://github.com/Nazky/UnleashedRecomp-Prospero research/UnleashedRecomp-Prospero
+ps5/build.sh --iso /path/to/TableTennis.iso
+```
+
+The first build downloads and builds the SDK fork and Mesa, which takes a
+while; later builds reuse them. The result is `dist/ps5/PPSA99911/`:
+
+```text
+dist/ps5/PPSA99911/
+├── eboot.bin            signed executable
+├── sce_module/libc.prx  runtime module
+├── sce_sys/param.json   title metadata
+├── sce_sys/icon0.png    home-screen icon (launchers refuse a title without one)
+└── game/                your extracted disc (about 3.3 GiB)
+```
+
+Individual steps: `cmake --build build/ps5 --target tabletennis_ps5`,
+`ps5/tools/link-package.sh`, `ps5/tools/extract_game.py --iso PATH`.
+
+## Run
+
+Copy `dist/ps5/PPSA99911` to `/data/homebrew/PPSA99911` on the console (FTP)
+and start it from a homebrew launcher. Close the game before replacing
+`eboot.bin`: the console refuses the upload while it runs. Saves,
+configuration and the shader cache go to `/data/tabletennis`. The runtime's
+log is `logs/tabletennis_NNN.log` in the title folder, and what the driver and
+the C library print is `/data/rexglue/stdio.log`; when reporting a problem,
+those two are what is needed, plus the console's crash block if there is one
+(addresses in it are symbolized against `build/ps5/package/llvm-pie.elf`
+after subtracting the load base `0x400000`).
+
+Optional `rex_args.txt` beside `eboot.bin` holds one runtime argument per line,
+for example:
+
+```text
+--log_level=debug
+--ps5_display_width=1920
+--ps5_display_height=1080
+```
+
+### Diagnostics
+
+| Option | What it gives |
+|---|---|
+| `--frame_stats=true` | every five seconds in the log: frames per second, time per frame, memory-protection changes and write faults per frame |
+| `--watch_experiment=true` | with the above: a different write-watch setting in each window, to re-tune `src/main.cpp` |
+| L3 + R3 + touch pad click | a ten-second sampling profile of every runtime thread in `/data/rexglue/profile`; read it with `tools/read_profile.py DIR` |
+| `--ps5_thread_dump_seconds=N` | every N seconds, each thread's stack in `/data/rexglue/threads`, for a hang; read with `tools/read_thread_dump.py` |
+| `-DTT_PS5_HEAP_DEBUG=ON` (cmake) | red zones and a quarantine on every allocation, reported in `/data/rexglue/heap_debug.log` |
+
+## What has been checked
+
+- The whole pipeline on Linux: SDK fork, RADV, patched runtime, code
+  generation from the disc, cross-compile, link, FSELF signing, staging.
+- On a console (PS5, homebrew launcher, 4K display): start, intro, menus,
+  controller, sound, and a Training match at 60 frames per second.
+- The same patched runtime, console host sources (`src/main.cpp`,
+  `src/game_hooks.cpp`) and edited game code built **for Linux** boot the game
+  from the extracted `game` folder on Vulkan and reach the main menu, which
+  is a quick check of everything the two builds share.
+
+## Known problems
+
+- Just before a match starts, a turquoise box covers the top half of the
+  picture for a moment and fades out. Cause not found yet.
+- Only Training has been played. Other modes, saving, and long sessions are
+  untested.
+
+## Not there yet
+
+- Most of the PC host's additions: settings menu, photo mode, achievements UI,
+  button prompts, ultrawide, online play, updater. The console host has the
+  game's required edits (offline sign-in answers, tolerated null calls), the
+  intro skip and 60 FPS pacing; `--intro_skip=false` and `--game_language=fr`
+  (`de`, `es`, `it`) are available in `rex_args.txt`.
+- The rest of the Linux port's SDK patches (async submission, larger EDRAM,
+  integer scaling, texture packs, networking). Only its small runtime fixes
+  are included; see `sdk-patches/README.md`.
+- Surround output, DualSense haptics, home-screen background and music
+  (`pic0.dds`, `pic1.dds`, `snd0.at9`). The icon is drawn by
+  `tools/make_icon.py`; replace `sce_sys/icon0.png` with any 512x512 PNG.
+
+## Credits
+
+ReXGlue SDK (BSD 3-Clause) and Xenia, on which it is built. The PS5 platform
+work this depends on: mihawk-99 (PS5_PayloadSDK fork, PS5_Mesa, PS5_Vulkan),
+John Törnblom (ps5-payload-sdk), BlackBearReloaded (native app boilerplate,
+`libc.prx`), and Nazky (UnleashedRecomp-Prospero, the reference for how a
+recompiled Xbox 360 title is brought up on the console).
