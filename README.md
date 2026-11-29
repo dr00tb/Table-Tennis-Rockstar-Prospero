@@ -1,7 +1,5 @@
 # Table Tennis Recompiled — PlayStation 5
 
-<img src="ps5/sce_sys/icon0.png" width="200" align="right" alt="Icon: a table tennis ball badge with crossed bats">
-
 A native PlayStation 5 homebrew build of Rockstar's Xbox 360 Table Tennis,
 statically recompiled. It is a fork of
 [davidptrssvea/Table-Tennis-Rockstar-PC](https://github.com/davidptrssvea/Table-Tennis-Rockstar-PC),
