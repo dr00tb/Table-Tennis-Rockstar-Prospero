@@ -7,7 +7,7 @@
  *    to after it was freed, and is reported with the stack that freed it;
  *  - put a patterned red zone after every block: one that changes means the
  *    block was overrun, and is reported with the stack that allocated it.
- * Reports are appended to /data/rexglue/heap_debug.log (addresses minus the
+ * Reports are appended to /data/tabletennis/diagnostics/heap_debug.log (addresses minus the
  * executable's load base, 0x400000, are addresses in
  * build/ps5/package/llvm-pie.elf). Red zones are checked when a block is
  * freed, every few thousand operations, and when the process aborts.
@@ -15,6 +15,7 @@
  * Not for normal builds: every small free unwinds the stack.
  */
 
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -36,8 +37,15 @@ void __real_free(void *pointer);
 __attribute__((weak)) size_t __real_malloc_usable_size(const void *pointer);
 
 #ifndef HEAP_DEBUG_LOG
-#define HEAP_DEBUG_LOG "/data/rexglue/heap_debug.log"
+#define HEAP_DEBUG_LOG "/data/tabletennis/diagnostics/heap_debug.log"
 #endif
+
+/* The folders may not exist yet: allocations start before main does. */
+static int heap_debug_open_log(void) {
+   mkdir("/data/tabletennis", 0777);
+   mkdir("/data/tabletennis/diagnostics", 0777);
+   return open(HEAP_DEBUG_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
+}
 
 #define QUARANTINE_SLOTS 16384
 #define QUARANTINE_MAX_BYTES 96
@@ -89,7 +97,7 @@ report(const struct slot *slot, size_t offset)
    for (int i = 0; i < slot->frame_count && length < (int)sizeof(text) - 24; i++)
       length += snprintf(text + length, sizeof(text) - length, " %p", slot->frames[i]);
    length += snprintf(text + length, sizeof(text) - length, "\n");
-   const int fd = open(HEAP_DEBUG_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
+   const int fd = heap_debug_open_log();
    if (fd >= 0) {
       (void)write(fd, text, (size_t)length);
       close(fd);
@@ -173,7 +181,7 @@ report_overrun(const struct live *entry, size_t offset)
    for (int i = 0; i < entry->frame_count && length < (int)sizeof(text) - 24; i++)
       length += snprintf(text + length, sizeof(text) - length, " %p", entry->frames[i]);
    length += snprintf(text + length, sizeof(text) - length, "\n");
-   const int fd = open(HEAP_DEBUG_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
+   const int fd = heap_debug_open_log();
    if (fd >= 0) {
       (void)write(fd, text, (size_t)length);
       close(fd);
@@ -287,7 +295,7 @@ on_abort(int signal_number)
 {
    live_scan();
    scan();
-   const int fd = open(HEAP_DEBUG_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
+   const int fd = heap_debug_open_log();
    if (fd >= 0) {
       static const char text[] = "abort: red zones and quarantine checked\n";
       (void)write(fd, text, sizeof(text) - 1);

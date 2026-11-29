@@ -31,7 +31,7 @@ driver:
 | Audio | `sceAudioOut`, 48 kHz stereo |
 | Input | `scePad` (one DualSense as controller 1, with motor rumble) |
 | GPU backend | linked in statically instead of loaded as a plugin |
-| Entry point | arguments from `/app0/rex_args.txt`, logs under `/data/rexglue` |
+| Entry point | arguments from `/app0/rex_args.txt`, everything written under `/data/tabletennis` |
 
 The runtime changes are in `sdk-patches/`, applied to the pinned SDK source.
 `src/` is the console host application, `cmake/ps5-toolchain.cmake` the cross
@@ -75,13 +75,26 @@ Individual steps: `cmake --build build/ps5 --target tabletennis_ps5`,
 
 Copy `dist/ps5/PPSA99911` to `/data/homebrew/PPSA99911` on the console (FTP)
 and start it from a homebrew launcher. Close the game before replacing
-`eboot.bin`: the console refuses the upload while it runs. Saves,
-configuration and the shader cache go to `/data/tabletennis`. The runtime's
-log is `logs/tabletennis_NNN.log` in the title folder, and what the driver and
-the C library print is `/data/rexglue/stdio.log`; when reporting a problem,
-those two are what is needed, plus the console's crash block if there is one
-(addresses in it are symbolized against `build/ps5/package/llvm-pie.elf`
-after subtracting the load base `0x400000`).
+`eboot.bin`: the console refuses the upload while it runs.
+
+Everything the title writes is in one folder, `/data/tabletennis`, so deleting
+that folder removes all of it:
+
+| Path | What |
+|---|---|
+| `settings.ini` | the PS5 OPTIONS choices |
+| the profile folder, `cache/` | saves and the shader cache |
+| `logs/tabletennis.log` | the runtime's log of the current start; the two starts before it are kept as `tabletennis.1.log` and `tabletennis.2.log` |
+| `logs/stdio.log` | what the graphics driver and the C library print, replaced at every start |
+| `diagnostics/` | only when a diagnostic below is used |
+
+The graphics driver also keeps a shader cache, `radv-shader-cache`, in the
+title folder beside `eboot.bin`.
+
+When reporting a problem, the two files in `logs/` are what is needed, plus
+the console's crash block if there is one (addresses in it are symbolized
+against `build/ps5/package/llvm-pie.elf` after subtracting the load base
+`0x400000`).
 
 Optional `rex_args.txt` beside `eboot.bin` holds one runtime argument per line,
 for example:
@@ -112,9 +125,9 @@ OPTIONS in the main menu and in the pause menu has a **PS5 OPTIONS** entry
 |---|---|
 | `--frame_stats=true` | every five seconds in the log: frames per second, time per frame, memory-protection changes and write faults per frame |
 | `--watch_experiment=true` | with the above: a different write-watch setting in each window, to re-tune `src/main.cpp` |
-| L3 + R3 + touch pad click | a ten-second sampling profile of every runtime thread in `/data/rexglue/profile`; read it with `tools/read_profile.py DIR` |
-| `--ps5_thread_dump_seconds=N` | every N seconds, each thread's stack in `/data/rexglue/threads`, for a hang; read with `tools/read_thread_dump.py` |
-| `-DTT_PS5_HEAP_DEBUG=ON` (cmake) | red zones and a quarantine on every allocation, reported in `/data/rexglue/heap_debug.log` |
+| L3 + R3 + touch pad click | a ten-second sampling profile of every runtime thread in `diagnostics/profile`; read it with `tools/read_profile.py DIR` |
+| `--ps5_thread_dump_seconds=N` | every N seconds, each thread's stack in `diagnostics/threads`, for a hang; read with `tools/read_thread_dump.py` |
+| `-DTT_PS5_HEAP_DEBUG=ON` (cmake) | red zones and a quarantine on every allocation, reported in `diagnostics/heap_debug.log` |
 
 ## Keeping up with upstream
 

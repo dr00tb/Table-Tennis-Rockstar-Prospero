@@ -79,3 +79,9 @@ extern "C" long pathconf(const char*, int name) {
       return -1;
   }
 }
+
+// Everything the runtime writes for itself goes under the title's own data
+// folder: logs in logs/, diagnostics in diagnostics/ (rex/platform/ps5_paths.h).
+extern "C" const char* rex_ps5_data_directory(void) {
+  return "/data/tabletennis";
+}

@@ -389,6 +389,25 @@ index e3fc40d..ea94427 100644
  #else
  #error No library names provided for the target platform.
  #endif
+diff --git a/include/rex/platform/ps5_paths.h b/include/rex/platform/ps5_paths.h
+new file mode 100644
+index 0000000..9e4546f
+--- /dev/null
++++ b/include/rex/platform/ps5_paths.h
+@@ -0,0 +1,13 @@
++/**
++ * ReXGlue runtime - where a PlayStation 5 title keeps what it writes.
++ */
++#pragma once
++
++extern "C" {
++// The one writable folder the runtime uses for itself: logs go to
++// <folder>/logs and diagnostics to <folder>/diagnostics, so that removing a
++// title's data removes everything it left. The runtime's own definition is
++// weak and answers "/data/rexglue"; a title defines this function to name its
++// own folder (no trailing slash; the string must stay valid).
++const char* rex_ps5_data_directory(void);
++}
 diff --git a/include/rex/platform/ps5_sce.h b/include/rex/platform/ps5_sce.h
 new file mode 100644
 index 0000000..21c3b67
@@ -640,7 +659,7 @@ index 352af67..d419d4c 100644
    void* arg_ = nullptr;
 diff --git a/include/rex/thread/thread_dump_ps5.h b/include/rex/thread/thread_dump_ps5.h
 new file mode 100644
-index 0000000..8115b63
+index 0000000..517d9c2
 --- /dev/null
 +++ b/include/rex/thread/thread_dump_ps5.h
 @@ -0,0 +1,29 @@
@@ -649,7 +668,7 @@ index 0000000..8115b63
 + *
 + * There is no debugger to attach to a title that hangs. This writes, for
 + * every runtime thread, where it is and the raw contents of its stack to
-+ * files under /data/rexglue/threads, to be read on the build machine
++ * files under <data folder>/diagnostics/threads (rex/platform/ps5_paths.h), to be read on the build machine
 + * (ps5/tools/read_thread_dump.py in the game repository).
 + */
 +
@@ -666,7 +685,7 @@ index 0000000..8115b63
 +void StartThreadDumpWatchdog(int seconds);
 +
 +// Sampling profile, for "why is it slow": samples every registered thread
-+// about 30 times a second for ten seconds into /data/rexglue/profile, one
++// about 30 times a second for ten seconds into <data folder>/diagnostics/profile, one
 +// file per thread. Returns at once; a request during a run is ignored.
 +// Call StartProfilerService() once at startup for requests to be served.
 +void StartProfilerService();
@@ -1383,6 +1402,24 @@ index ef5bdf4..f7fa444 100644
    // get preferred data home
    if (auto xdg = rex::platform::env::get("XDG_DATA_HOME")) {
      return std::filesystem::path(*xdg);
+diff --git a/src/core/logging.cpp b/src/core/logging.cpp
+index 1645848..ffdb04c 100644
+--- a/src/core/logging.cpp
++++ b/src/core/logging.cpp
+@@ -228,7 +228,13 @@ void InitLogging(const LogConfig& config) {
+   if (!resolved_path.empty()) {
+     auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+         resolved_path, static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024,
++#if REX_PLATFORM_PS5
++        // A console title must not fill the disk unnoticed: a new file at
++        // every start, and only the two before it kept.
++        std::min<size_t>(static_cast<size_t>(REXCVAR_GET(log_max_files)), 2), true);
++#else
+         static_cast<size_t>(REXCVAR_GET(log_max_files)), false);
++#endif
+     sink->set_level(spdlog::level::trace);
+     sink->set_pattern(config.file_pattern);
+     g_file_sink = sink;
 diff --git a/src/core/mapped_memory_posix.cpp b/src/core/mapped_memory_posix.cpp
 index 8ee8e34..74bdb2c 100644
 --- a/src/core/mapped_memory_posix.cpp
@@ -1846,10 +1883,10 @@ index b4b885a..19ace70 100644
  #include <unistd.h>
 diff --git a/src/core/thread_dump_ps5.cpp b/src/core/thread_dump_ps5.cpp
 new file mode 100644
-index 0000000..e197575
+index 0000000..9619aed
 --- /dev/null
 +++ b/src/core/thread_dump_ps5.cpp
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,279 @@
 +/**
 + * ReXGlue runtime - PlayStation 5 stall diagnostics (see the header).
 + *
@@ -1862,6 +1899,8 @@ index 0000000..e197575
 + */
 +
 +#include <rex/thread/thread_dump_ps5.h>
++
++#include <rex/platform/ps5_paths.h>
 +
 +#include <atomic>
 +#include <chrono>
@@ -1883,6 +1922,10 @@ index 0000000..e197575
 +
 +static_assert(REX_PLATFORM_PS5, "This file is PS5-only");
 +
++extern "C" __attribute__((weak)) const char* rex_ps5_data_directory(void) {
++  return "/data/rexglue";
++}
++
 +namespace rex::thread::ps5 {
 +
 +namespace {
@@ -1891,7 +1934,6 @@ index 0000000..e197575
 +constexpr size_t kMaxThreads = 256;
 +constexpr size_t kChunk = 16384;
 +constexpr size_t kMaxStackBytes = 1024 * 1024;
-+constexpr const char* kDirectory = "/data/rexglue/threads";
 +
 +struct Header {
 +  uint64_t magic;  // "TTDUMP01"
@@ -1910,7 +1952,17 @@ index 0000000..e197575
 +  uint64_t stack_bytes;
 +};
 +constexpr size_t kSampleStackBytes = 2048;
-+constexpr const char* kProfileDirectory = "/data/rexglue/profile";
++
++// <data folder>/diagnostics/<name>, created; `out` must hold 192 bytes.
++void DiagnosticsDirectory(const char* name, char* out) {
++  char parent[160];
++  std::snprintf(parent, sizeof(parent), "%s", rex_ps5_data_directory());
++  mkdir(parent, 0777);
++  std::snprintf(parent, sizeof(parent), "%s/diagnostics", rex_ps5_data_directory());
++  mkdir(parent, 0777);
++  std::snprintf(out, 192, "%s/%s", parent, name);
++  mkdir(out, 0777);
++}
 +std::atomic<bool> sampling{false};
 +std::atomic<bool> profile_requested{false};
 +std::atomic<bool> profiler_started{false};
@@ -1967,14 +2019,14 @@ index 0000000..e197575
 +}
 +
 +void DumpAll(int round) {
-+  mkdir("/data/rexglue", 0777);
-+  mkdir(kDirectory, 0777);
++  char kDirectory[192];
++  DiagnosticsDirectory("threads", kDirectory);
 +  for (size_t i = 0; i < kMaxThreads; ++i) {
 +    pthread_t thread = threads[i].load(std::memory_order_acquire);
 +    if (!thread || pthread_equal(thread, pthread_self())) {
 +      continue;
 +    }
-+    char path[128];
++    char path[256];
 +    std::snprintf(path, sizeof(path), "%s/round%d_slot%03zu.bin", kDirectory, round, i);
 +    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
 +    if (fd < 0) {
@@ -2006,8 +2058,8 @@ index 0000000..e197575
 +
 +void RunProfile() {
 +  constexpr int kSamples = 300;
-+  mkdir("/data/rexglue", 0777);
-+  mkdir(kProfileDirectory, 0777);
++  char kProfileDirectory[192];
++  DiagnosticsDirectory("profile", kProfileDirectory);
 +  int fds[kMaxThreads];
 +  for (size_t i = 0; i < kMaxThreads; ++i) {
 +    fds[i] = -1;
@@ -2020,7 +2072,7 @@ index 0000000..e197575
 +        continue;
 +      }
 +      if (fds[i] < 0) {
-+        char path[128];
++        char path[256];
 +        std::snprintf(path, sizeof(path), "%s/slot%03zu.bin", kProfileDirectory, i);
 +        fds[i] = open(path, O_RDWR | O_CREAT | O_TRUNC, 0666);
 +        if (fds[i] < 0) {
@@ -2049,7 +2101,7 @@ index 0000000..e197575
 +    }
 +  }
 +  // Marks a finished run for whoever fetches the files.
-+  char path[128];
++  char path[256];
 +  std::snprintf(path, sizeof(path), "%s/done", kProfileDirectory);
 +  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
 +  if (fd >= 0) {
@@ -3156,10 +3208,21 @@ index 5bd3dc5..f60f5e9 100644
      pkg_check_modules(X11_XCB REQUIRED x11-xcb)
      # Required, not optional: vulkan/api.h pulls in <wayland-client.h> on every
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index b94fe9e..f2e7898 100644
+index b94fe9e..5e1dab5 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
-@@ -26,7 +26,11 @@
+@@ -9,6 +9,10 @@
+  *              See LICENSE file in the project root for full license text.
+  */
+ 
++#include <rex/platform.h>
++#if REX_PLATFORM_PS5
++#include <rex/platform/ps5_paths.h>
++#endif
+ #include <rex/rex_app.h>
+ 
+ #include <cstdlib>
+@@ -26,7 +30,11 @@
  #include <rex/ui/overlay/debug_overlay.h>
  #include <rex/ui/overlay/settings_overlay.h>
  #include <rex/audio/audio_system.h>
@@ -3171,7 +3234,29 @@ index b94fe9e..f2e7898 100644
  #include <rex/input/input_system.h>
  #include <rex/kernel/init.h>
  #include <rex/string/numeric.h>
-@@ -307,7 +311,11 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -166,10 +174,21 @@ bool ReXApp::SetupEnvironment() {
+   auto category_levels = rex::ParseCategoryLevelsFromConfig(config_path_);
+   auto log_config = rex::BuildLogConfig(log_file_cvar.empty() ? nullptr : log_file_cvar.c_str(),
+                                         log_level_str, category_levels);
++#if REX_PLATFORM_PS5
++  // One log beside stdio.log in the title's data folder, not a new numbered
++  // file in the package folder at every start (see logging.cpp for how many
++  // earlier ones are kept).
++  std::string ps5_log_file;
++  if (log_file_cvar.empty()) {
++    ps5_log_file = std::string(rex_ps5_data_directory()) + "/logs/" + std::string(GetName()) + ".log";
++    log_config.log_file = ps5_log_file.c_str();
++  }
++#else
+   if (log_file_cvar.empty()) {
+     log_config.app_name = std::string(GetName());
+     log_config.log_dir = (exe_dir / "logs").string();
+   }
++#endif
+ 
+   rex::InitLogging(log_config);
+   rex::RegisterLogLevelCallback();
+@@ -307,7 +326,11 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
  
  bool ReXApp::SetupPresentation() {
    config_.gpu_plugin = REXCVAR_GET(gpu_plugin);
@@ -3624,10 +3709,10 @@ index 0000000..319f3ef
 +}  // namespace rex::ui
 diff --git a/src/ui/windowed_app_main_ps5.cpp b/src/ui/windowed_app_main_ps5.cpp
 new file mode 100644
-index 0000000..87a3869
+index 0000000..54ebeae
 --- /dev/null
 +++ b/src/ui/windowed_app_main_ps5.cpp
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,158 @@
 +/**
 + * ReXGlue runtime - PlayStation 5 entry point.
 + *
@@ -3659,6 +3744,7 @@ index 0000000..87a3869
 +#include <rex/cvar.h>
 +#include <rex/logging.h>
 +#include <rex/platform.h>
++#include <rex/platform/ps5_paths.h>
 +#include <rex/platform/ps5_sce.h>
 +#include <rex/thread/thread_dump_ps5.h>
 +#include <rex/ui/windowed_app.h>
@@ -3666,16 +3752,20 @@ index 0000000..87a3869
 +
 +REXCVAR_DEFINE_INT32(ps5_thread_dump_seconds, 0, "PS5",
 +                     "Diagnostics for a hang: after this many seconds (and twice more), write every "
-+                     "runtime thread's position and stack to /data/rexglue/threads");
++                     "runtime thread's position and stack to the data folder's diagnostics/threads");
 +
 +namespace {
 +
 +constexpr const char* kArgumentFile = "/app0/rex_args.txt";
-+constexpr const char* kLogDirectory = "/data/rexglue";
-+constexpr const char* kStdioLog = "/data/rexglue/stdio.log";
 +
 +void RedirectStdio() {
-+  mkdir(kLogDirectory, 0777);
++  // <data folder>/logs/stdio.log, replaced at every start.
++  const std::string data_directory = rex_ps5_data_directory();
++  const std::string log_directory = data_directory + "/logs";
++  const std::string stdio_log = log_directory + "/stdio.log";
++  const char* kStdioLog = stdio_log.c_str();
++  mkdir(data_directory.c_str(), 0777);
++  mkdir(log_directory.c_str(), 0777);
 +  // Both streams are buffered and flushed once a second from a thread of
 +  // their own (StartStdioFlusher), so that a line printed from a thread that
 +  // must not wait - the graphics driver prints statistics while it holds its
@@ -3688,7 +3778,7 @@ index 0000000..87a3869
 +  }
 +  // Relative paths (the runtime's default "logs" directory among them) must
 +  // not resolve inside the read-only package.
-+  (void)chdir(kLogDirectory);
++  (void)chdir(data_directory.c_str());
 +}
 +
 +void StartStdioFlusher() {
