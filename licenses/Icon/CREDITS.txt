@@ -6,4 +6,6 @@ The artwork is credited separately and is not covered by the project's MIT
 license. No ownership of the artwork or underlying game branding is claimed.
 
 The PlayStation 5 build's home-screen icon (ps5/sce_sys/icon0.png) is the same
-artwork, enlarged from the 256x256 icon to the 512x512 the console asks for.
+artwork, unaltered, placed on a square backdrop (a blurred piece of the
+title's background picture) because the console shows icons as full squares.
+It is made by ps5/tools/make_icon.py.

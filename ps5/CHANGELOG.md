@@ -9,7 +9,7 @@ from has its own history in the root `CHANGELOG.md`.
   (Bilinear stays the default). The runtime already carried the shaders; they
   were only switched off in this build.
 - The home-screen icon is now the Windows project's (artwork by POOTERMAN,
-  see `licenses/Icon`), and the title has a start-up splash and home-screen
+  see `licenses/Icon`) on a square backdrop, and the title has a start-up splash and home-screen
   background (`ps5/sce_sys/background.png`, converted when packaging). The
   game dismisses the splash once it has presented its first frames.
 
