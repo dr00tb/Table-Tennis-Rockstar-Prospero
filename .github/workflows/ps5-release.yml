@@ -60,7 +60,17 @@ jobs:
       - name: Build tools
         run: bash ps5/tools/ci-setup-ubuntu.sh
 
+      # GitHub throttles anonymous clones (HTTP 401, "temporarily limiting
+      # unauthenticated downloads") after the large driver source download,
+      # so the build's own clones answer that challenge with the job's token.
+      - name: Git credentials for github.com
+        run: |
+          git config --global credential.https://github.com.helper \
+            '!f() { test "$1" = get && printf "username=x-access-token\npassword=%s\n" "$GIT_CLONE_TOKEN"; }; f'
+
       - name: PS5 toolchain checkout
+        env:
+          GIT_CLONE_TOKEN: ${{ github.token }}
         run: |
           if [[ ! -d $PS5_TOOLING_ROOT/.git ]]; then
             git init -q "$PS5_TOOLING_ROOT"
@@ -70,6 +80,8 @@ jobs:
           git -C "$PS5_TOOLING_ROOT" checkout -q FETCH_HEAD
 
       - name: Build
+        env:
+          GIT_CLONE_TOKEN: ${{ github.token }}
         run: ps5/build.sh --xex /input/default.xex --jobs 10
 
       - name: Package

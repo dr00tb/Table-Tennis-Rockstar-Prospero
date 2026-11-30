@@ -86,7 +86,7 @@ if [[ ! -d $sdk_src/.git ]]; then
         git clone --recursive --depth 1 --shallow-submodules --branch "$rexglue_tag" "$rexglue_repo" "$sdk_src" && break
         rm -rf "$sdk_src"
         ((attempt < 3)) || die "could not fetch ReXGlue SDK $rexglue_tag"
-        sleep 20
+        sleep 60
     done
 fi
 if [[ $(cat "$sdk_src/.tt-ps5-patches" 2>/dev/null) != "$stamp" ]]; then
