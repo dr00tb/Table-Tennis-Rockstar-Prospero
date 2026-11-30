@@ -3,7 +3,7 @@
 Versions of the PS5 port, newest first. The Windows project this is forked
 from has its own history in the root `CHANGELOG.md`.
 
-## Unreleased
+## 0.2.0
 
 - **3840x2160 rendering**, as a third choice under 3D RESOLUTION. It was left
   out of 0.1.0 because a match ran at about 43 frames per second. A GPU
