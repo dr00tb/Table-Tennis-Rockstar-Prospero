@@ -1,10 +1,12 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 9b3cdf5..926f2b7 100644
+index 9b3cdf5..1bc7f3e 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -22,6 +22,9 @@ option(REXGLUE_BUILD_TESTS       "Build PPC instruction and unit tests" OFF)
+@@ -21,7 +21,11 @@ project(ReXGlue
+ option(REXGLUE_BUILD_TESTS       "Build PPC instruction and unit tests" OFF)
  option(REXGLUE_ENABLE_SANITIZERS "Enable UndefinedBehaviorSanitizer" OFF)
  option(REXGLUE_ENABLE_FIDELITYFX "Enable optional AMD FidelityFX integration (experimental)" OFF)
++option(REXGLUE_FIDELITYFX_SPATIAL "CAS and FSR 1 output filters from the bundled shaders, without the FidelityFX SDK" OFF)
  option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" ON)
 +if(PS5)
 +    set(REXGLUE_ENABLE_TRACY OFF CACHE BOOL "" FORCE)
@@ -12,7 +14,7 @@ index 9b3cdf5..926f2b7 100644
  option(REXGLUE_ENABLE_PERF_COUNTERS        "Enable lightweight perf counter registry and overlay" ON)
  # Propagate profiling defines globally (compiled out in Release)
  if(REXGLUE_ENABLE_TRACY)
-@@ -116,7 +119,7 @@ endfunction()
+@@ -116,7 +120,7 @@ endfunction()
  
  if(NOT WIN32)
      # Use appropriate code model based on architecture
@@ -21,7 +23,7 @@ index 9b3cdf5..926f2b7 100644
          # Large code model on Linux x86_64 for linking with very large recompiled executables (35MB+).
          # macOS uses small: the ld64 linker on macOS 15+ rejects text relocations produced
          # by -mcmodel=large, and macOS maps binaries in the low address space so ±2GB is sufficient.
-@@ -149,7 +152,11 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+@@ -149,7 +153,11 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
      list(GET CMAKE_OSX_ARCHITECTURES 0 REX_TARGET_PROCESSOR)
  endif()
  
@@ -34,7 +36,7 @@ index 9b3cdf5..926f2b7 100644
      if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
          set(REX_PLATFORM "win-amd64")
      elseif(REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
-@@ -186,9 +193,13 @@ add_compile_definitions(REXGLUE_BUILD_CONFIG="$<CONFIG>")
+@@ -186,9 +194,13 @@ add_compile_definitions(REXGLUE_BUILD_CONFIG="$<CONFIG>")
  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/rex_pch.cmake)
  
  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/rex_version.cmake)
@@ -49,7 +51,7 @@ index 9b3cdf5..926f2b7 100644
  
  # Strip the -id trailer (if any) for the numeric-only version.
  string(REGEX REPLACE "-.*$" "" REXGLUE_NUMERIC_VERSION "${REXGLUE_FULL_VERSION}")
-@@ -259,8 +270,11 @@ add_subdirectory(src/audio)
+@@ -259,8 +271,11 @@ add_subdirectory(src/audio)
  add_subdirectory(src/graphics)
  add_subdirectory(src/system)
  add_subdirectory(src/kernel)
@@ -63,7 +65,7 @@ index 9b3cdf5..926f2b7 100644
  
  # Add tests subdirectory if tests are enabled
  if(REXGLUE_BUILD_TESTS)
-@@ -286,7 +300,7 @@ message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
+@@ -286,7 +301,7 @@ message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
  message(STATUS "===========================================")
  
  # SDK install/export rules (skipped when consumed as a subdirectory)
@@ -4363,7 +4365,7 @@ index 77bce25..1296385 100644
    auto guest_thread = guest_object<X_KTHREAD>();
    std::unique_lock<std::mutex> lock(suspend_mutex_);
 diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
-index 5bd3dc5..f60f5e9 100644
+index 5bd3dc5..af46d01 100644
 --- a/src/ui/CMakeLists.txt
 +++ b/src/ui/CMakeLists.txt
 @@ -12,13 +12,22 @@ set(REXUI_CORE_SOURCES
@@ -4415,7 +4417,21 @@ index 5bd3dc5..f60f5e9 100644
  target_link_libraries(rexui PRIVATE utf8cpp)
  
  if(REXGLUE_FIDELITYFX_SOURCE_DIR AND EXISTS "${REXGLUE_FIDELITYFX_SOURCE_DIR}/sdk/include")
-@@ -146,7 +159,9 @@ if(REXGLUE_USE_VULKAN)
+@@ -124,6 +137,13 @@ if(REXGLUE_FIDELITYFX_SOURCE_DIR AND EXISTS "${REXGLUE_FIDELITYFX_SOURCE_DIR}/sd
+     target_compile_definitions(rexui PRIVATE REX_HAS_FIDELITYFX_SDK=1)
+ endif()
+ 
++# The CAS and FSR 1 output filters are shaders that ship with this SDK and
++# need nothing from AMD's: this turns them on without fetching it (FSR 2 and 3,
++# which need its runtime, stay off).
++if(REXGLUE_FIDELITYFX_SPATIAL)
++    target_compile_definitions(rexui PRIVATE REX_HAS_FIDELITYFX_SDK=1)
++endif()
++
+ set(REXUI_HAS_FIDELITYFX_RUNTIME OFF)
+ if(TARGET amd_fidelityfx_vk)
+     target_link_libraries(rexui PRIVATE amd_fidelityfx_vk)
+@@ -146,7 +166,9 @@ if(REXGLUE_USE_VULKAN)
  endif()
  
  # Platform-specific dependencies

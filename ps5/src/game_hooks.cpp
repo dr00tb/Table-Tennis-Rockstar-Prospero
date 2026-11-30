@@ -47,10 +47,23 @@ REXCVAR_DEFINE_BOOL(intro_skip, true, "UI",
 extern "C" REX_FUNC(__imp__VdSwap);
 extern "C" REX_FUNC(__imp__XamUserGetXUID);
 
+#if REX_PLATFORM_PS5
+extern "C" int sceSystemServiceHideSplashScreen(void);
+#endif
+
 extern "C" void Tabletennis_VdSwap_Hook(PPCContext& ctx, uint8_t* base) {
   // Pacing happens earlier, at the start of the swap (pacing::BeforeSwap).
   tabletennis::intro::PollStartupPad();
   __imp__VdSwap(ctx, base);
+#if REX_PLATFORM_PS5
+  // The console keeps the start-up splash (sce_sys/pic0.dds) over the title's
+  // picture until the title says it is ready: do that once the game has
+  // presented a few frames of its own.
+  static int frames_until_splash_hidden = 4;
+  if (frames_until_splash_hidden > 0 && --frames_until_splash_hidden == 0) {
+    sceSystemServiceHideSplashScreen();
+  }
+#endif
 }
 extern "C" void __imp__Tabletennis_VdSwap_Hook(PPCContext& ctx, uint8_t* base) {
   Tabletennis_VdSwap_Hook(ctx, base);

@@ -66,6 +66,8 @@ dist/ps5/PPSA99911/
 ├── sce_module/libc.prx  runtime module
 ├── sce_sys/param.json   title metadata
 ├── sce_sys/icon0.png    home-screen icon (launchers refuse a title without one)
+├── sce_sys/pic0.dds     start-up splash, made from ps5/sce_sys/background.png
+├── sce_sys/pic1.dds     home-screen background, the same picture
 └── game/                your extracted disc (about 3.3 GiB)
 ```
 
@@ -138,6 +140,7 @@ OPTIONS in the main menu and in the pause menu has a **PS5 OPTIONS** entry
 |---|---|---|
 | 3D resolution | 1280x720, 2560x1440, 3840x2160 | after a restart. All three hold 60 FPS in a match on a PS5 |
 | Anti-aliasing | off, FXAA, FXAA Extreme | after a restart |
+| Sharpening / scaling | Bilinear, CAS, FSR | after a restart. How the picture is scaled to the screen: FSR 1 for 720p and 1440p, CAS to sharpen at any size |
 | Button icons | PlayStation, Xbox | at once |
 | Skip intro with any button | on, off | at once |
 
@@ -200,9 +203,9 @@ outside its allowlist on this branch; that is expected.
 ## Not there yet
 
 - Most of the PC host's additions: photo mode, achievements UI, ultrawide,
-  online play, updater, the CAS and FSR output filters (they need AMD's
-  FidelityFX library). Ported: the offline main menu with QUIT GAME, the
-  intro skip, PlayStation button icons, and a settings page (below).
+  online play, updater. Ported: the offline main menu with QUIT GAME, the
+  intro skip, PlayStation button icons, the CAS and FSR output filters, and
+  a settings page (below).
 - A frame rate choice. The game advances 1/60 s per frame, so any other rate
   plays in fast or slow motion. The console host has the
   game's required edits (offline sign-in answers, tolerated null calls), the
@@ -211,9 +214,7 @@ outside its allowlist on this branch; that is expected.
 - The rest of the Linux port's SDK patches (async submission, larger EDRAM,
   integer scaling, texture packs, networking). Only its small runtime fixes
   are included; see `sdk-patches/README.md`.
-- Surround output, DualSense haptics, home-screen background and music
-  (`pic0.dds`, `pic1.dds`, `snd0.at9`). The icon is drawn by
-  `tools/make_icon.py`; replace `sce_sys/icon0.png` with any 512x512 PNG.
+- Surround output, DualSense haptics, home-screen music (`snd0.at9`).
 
 ## Credits
 

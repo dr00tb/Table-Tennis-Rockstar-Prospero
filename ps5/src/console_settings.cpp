@@ -54,6 +54,12 @@ std::vector<Row> DefaultRows() {
        {"none", "fxaa", "fxaa_extreme"},
        {"OFF", "FXAA", "FXAA EXTREME"},
        0, true},
+      {"post", "SHARPENING / SCALING",
+       "How the picture is brought to the screen's size. FSR is a sharper upscale for 720p and "
+       "1440p; CAS sharpens at any resolution. Applies after restarting the game.",
+       {"bilinear", "cas", "fsr"},
+       {"BILINEAR", "CAS", "FSR"},
+       0, true},
       {"button_prompts", "BUTTON ICONS",
        "The symbols shown in menus and tutorials. Changes apply immediately.",
        {"playstation", "xbox"},
@@ -113,6 +119,8 @@ void Apply(const std::string& key, const std::string& value) {
     SetFlag("draw_resolution_scale_y", scale);
   } else if (key == "aa") {
     SetFlag("swap_post_effect", value);
+  } else if (key == "post") {
+    SetFlag("present_effect", value);
   } else if (key == "button_prompts" || key == "intro_skip") {
     SetFlag(key.c_str(), value);
   }

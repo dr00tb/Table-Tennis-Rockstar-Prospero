@@ -114,6 +114,21 @@ cp "$repo/ps5/sce_sys/param.json" "$dist/sce_sys/param.json"
 for asset in icon0.png pic0.dds pic1.dds snd0.at9; do
     [[ -f $repo/ps5/sce_sys/$asset ]] && cp "$repo/ps5/sce_sys/$asset" "$dist/sce_sys/$asset"
 done
+# Start-up splash (pic0) and home-screen background (pic1): the console wants
+# 3840x2160 BC7 DDS files, made here from the one PNG kept in the repository.
+if [[ -f $repo/ps5/sce_sys/background.png ]]; then
+    dds_tool=$work/png_to_bc7_dds
+    if [[ ! -x $dds_tool ]]; then
+        dds_source=$tooling/tools/png_to_bc7_dds/png_to_bc7_dds.cpp
+        "${CXX:-c++}" -std=c++20 -O3 -fopenmp -I"$tooling/thirdparty/stb" "$dds_source" -o "$dds_tool" 2>/dev/null \
+            || "${CXX:-c++}" -std=c++20 -O3 -I"$tooling/thirdparty/stb" "$dds_source" -o "$dds_tool"
+    fi
+    if [[ ! -f $work/pic0.dds || $repo/ps5/sce_sys/background.png -nt $work/pic0.dds ]]; then
+        "$dds_tool" "$repo/ps5/sce_sys/background.png" "$work/pic0.dds" >/dev/null
+    fi
+    cp "$work/pic0.dds" "$dist/sce_sys/pic0.dds"
+    cp "$work/pic0.dds" "$dist/sce_sys/pic1.dds"
+fi
 [[ -f $tooling/runtime/libc.prx ]] || bash "$tooling/tools/rebuild-libc.sh"
 cp "$tooling/runtime/libc.prx" "$dist/sce_module/libc.prx"
 [[ -f $repo/ps5/rex_args.txt ]] && cp "$repo/ps5/rex_args.txt" "$dist/rex_args.txt"

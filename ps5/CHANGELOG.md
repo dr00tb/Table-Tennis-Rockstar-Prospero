@@ -3,6 +3,16 @@
 Versions of the PS5 port, newest first. The Windows project this is forked
 from has its own history in the root `CHANGELOG.md`.
 
+## 0.3.0
+
+- **CAS and FSR output filters**, as SHARPENING / SCALING in PS5 OPTIONS
+  (Bilinear stays the default). The runtime already carried the shaders; they
+  were only switched off in this build.
+- The home-screen icon is now the Windows project's (artwork by POOTERMAN,
+  see `licenses/Icon`), and the title has a start-up splash and home-screen
+  background (`ps5/sce_sys/background.png`, converted when packaging). The
+  game dismisses the splash once it has presented its first frames.
+
 ## 0.2.0
 
 - **3840x2160 rendering**, as a third choice under 3D RESOLUTION. It was left

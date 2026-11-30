@@ -4,3 +4,6 @@ https://www.deviantart.com/pooterman
 Converted from the user-supplied PNG to a Windows ICO with multiple sizes.
 The artwork is credited separately and is not covered by the project's MIT
 license. No ownership of the artwork or underlying game branding is claimed.
+
+The PlayStation 5 build's home-screen icon (ps5/sce_sys/icon0.png) is the same
+artwork, enlarged from the 256x256 icon to the 512x512 the console asks for.

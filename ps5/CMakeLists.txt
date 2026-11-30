@@ -25,6 +25,8 @@ if(NOT EXISTS "${TT_GENERATED_DIR}/sources.cmake")
     message(FATAL_ERROR "Generated game code not found; run codegen first (see ps5/README.md)")
 endif()
 
+# The CAS and FSR 1 output filters: shaders the SDK already carries.
+set(REXGLUE_FIDELITYFX_SPATIAL ON CACHE BOOL "" FORCE)
 add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
 
 include("${TT_GENERATED_DIR}/sources.cmake")
