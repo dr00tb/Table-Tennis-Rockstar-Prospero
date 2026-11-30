@@ -13,6 +13,19 @@ set -euo pipefail
 
 llvm=${LLVM_VERSION:-23}
 export DEBIAN_FRONTEND=noninteractive
+
+# Ubuntu's own archive servers have been unreachable for hours at a time, and
+# apt then waits on them without end: use a mirror when they do not answer
+# (UBUNTU_MIRROR picks one), and never wait long on any server.
+echo 'Acquire::http::Timeout "30"; Acquire::https::Timeout "30"; Acquire::Retries "3";' \
+    | sudo tee /etc/apt/apt.conf.d/80tt-timeouts >/dev/null
+sudo apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null 2>&1 || true
+if [[ -n ${UBUNTU_MIRROR:-} ]] || ! curl -fsS -m 10 -o /dev/null http://archive.ubuntu.com/ubuntu/dists/noble/InRelease; then
+    mirror=${UBUNTU_MIRROR:-https://mirrors.edge.kernel.org/ubuntu}
+    echo "Using the Ubuntu mirror $mirror"
+    sudo sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#$mirror/#g" \
+        /etc/apt/sources.list.d/ubuntu.sources
+fi
 sudo apt-get update -qq
 sudo apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg
 if ! apt-cache show "clang-$llvm" >/dev/null 2>&1; then
