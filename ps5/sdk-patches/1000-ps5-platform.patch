@@ -219,7 +219,7 @@ index ac6b056..da40eb7 100644
    // from a device loss.
    void OnHostGpuLossFromAnyThread(bool is_responsible);
 diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
-index d26cd4f..6a2f595 100644
+index d26cd4f..b1bde24 100644
 --- a/include/rex/graphics/pipeline/texture/cache.h
 +++ b/include/rex/graphics/pipeline/texture/cache.h
 @@ -21,6 +21,7 @@
@@ -242,6 +242,58 @@ index d26cd4f..6a2f595 100644
  class TextureCache {
   public:
    // Hard limit, originating from the half-pixel offset filling hack in the
+@@ -81,6 +87,17 @@ class TextureCache {
+   virtual void BeginFrame();
+ 
+   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
++
++  // Direct resolves (resolution scaling only): a resolve may write a
++  // texture's host image straight from the render target, skipping the scaled
++  // resolve buffer. The buffer is then stale for that range, which is tracked
++  // here: a texture written that way is not reloaded from the buffer, and if
++  // anything else loads from a stale range, that range goes back to buffer
++  // resolves for good.
++  // (The functions that take a texture are with the protected ones below.)
++  // A resolve has written the range to the scaled resolve buffer.
++  void OnBufferResolve(uint32_t start_unscaled, uint32_t length_unscaled);
++  uint64_t direct_resolve_blocked_count() const { return direct_resolve_blocked_count_; }
+   // Ensures the memory backing the range in the scaled resolve address space is
+   // allocated and returns whether it is.
+   virtual bool EnsureScaledResolveMemoryCommitted(uint32_t /*start_unscaled*/,
+@@ -238,6 +255,10 @@ class TextureCache {
+ 
+     void LogAction(const char* action) const;
+ 
++    // Direct resolve state, see TextureCache::FindDirectResolveTarget.
++    bool direct_resolve_current = false;
++    bool loaded_from_buffer_once = false;
++
+    protected:
+     // If track_usage is false, the texture won't be added to the LRU list.
+     explicit Texture(TextureCache& texture_cache, const TextureKey& key, bool track_usage = true);
+@@ -605,6 +626,22 @@ class TextureCache {
+ 
+   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
+ 
++ protected:
++  // The one recently used, loaded, single-level 2D scaled texture whose base
++  // level contains the range, or null.
++  Texture* FindDirectResolveTarget(uint32_t start_unscaled, uint32_t length_unscaled);
++  void OnDirectResolve(Texture& texture, uint32_t start_unscaled, uint32_t length_unscaled);
++
++ private:
++
++  // [start, end) guest address ranges.
++  using DirectResolveRange = std::pair<uint32_t, uint32_t>;
++  static bool DirectResolveRangesIntersect(const std::vector<DirectResolveRange>& ranges,
++                                           uint32_t start, uint32_t end);
++  std::vector<DirectResolveRange> direct_resolve_stale_ranges_;
++  std::vector<DirectResolveRange> direct_resolve_blocked_ranges_;
++  uint64_t direct_resolve_blocked_count_ = 0;
++
+   uint64_t textures_total_host_memory_usage_ = 0;
+ 
+   Texture* texture_used_first_ = nullptr;
 diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
 index 4d85a2b..a520f3c 100644
 --- a/include/rex/graphics/shared_memory.h
@@ -269,6 +321,236 @@ index 4d85a2b..a520f3c 100644
  class SharedMemory {
   public:
    static constexpr uint32_t kBufferSizeLog2 = 29;
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 696ff48..4b1eb55 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -143,6 +143,48 @@ class VulkanCommandProcessor : public CommandProcessor {
+   bool CompileGlslToSpirv(VkShaderStageFlagBits stage, std::string_view source,
+                           std::vector<uint32_t>& spirv_out, std::string& error_out) const;
+ 
++  // GPU profiler (--gpu_profile): where a frame's GPU time goes. A GPU
++  // timestamp is written whenever the kind of work changes, and the time
++  // between two marks is charged to the kind that was running.
++  enum class GpuProfileSection : uint8_t {
++    kOther,
++    kDraw,
++    kTransfer,
++    kResolve,
++    kTextureLoad,
++    kSwap,
++    kCount,
++  };
++  // Returns the section that was current, to go back to it.
++  GpuProfileSection GpuProfileEnter(GpuProfileSection section);
++  class GpuProfileScope {
++   public:
++    GpuProfileScope(VulkanCommandProcessor& command_processor, GpuProfileSection section)
++        : command_processor_(command_processor),
++          previous_(command_processor.GpuProfileEnter(section)) {}
++    ~GpuProfileScope() { command_processor_.GpuProfileEnter(previous_); }
++    GpuProfileScope(const GpuProfileScope&) = delete;
++    GpuProfileScope& operator=(const GpuProfileScope&) = delete;
++
++   private:
++    VulkanCommandProcessor& command_processor_;
++    GpuProfileSection previous_;
++  };
++  // True during one frame in every 1200: log each resolve and texture load.
++  bool GpuProfileDumping() const { return gpu_profile_dumping_; }
++  void GpuProfileCountTransfer(uint64_t samples) {
++    ++gpu_profile_transfers_;
++    gpu_profile_transfer_samples_ += samples;
++  }
++  void GpuProfileCountResolve(uint64_t samples) {
++    ++gpu_profile_resolves_;
++    gpu_profile_resolve_samples_ += samples;
++  }
++  void GpuProfileCountTextureLoad(uint64_t texels) {
++    ++gpu_profile_texture_loads_;
++    gpu_profile_texture_load_texels_ += texels;
++  }
++
+   // Returns the deferred drawing command list for the currently open
+   // submission.
+   DeferredCommandBuffer& deferred_command_buffer() {
+@@ -531,6 +573,49 @@ class VulkanCommandProcessor : public CommandProcessor {
+   std::deque<std::pair<uint64_t, VkSemaphore>> submissions_in_flight_semaphores_;
+ 
+   static constexpr uint32_t kMaxFramesInFlight = 3;
++
++  // GPU profiler state. One more slot than frames in flight, so the slot
++  // being reused always belongs to a frame the GPU has finished.
++  static constexpr uint32_t kGpuProfileSlots = kMaxFramesInFlight + 1;
++  static constexpr uint32_t kGpuProfileMarksPerFrame = 2048;
++  // Marks that are not sections: the end of a submission (what follows, until
++  // the next submission starts, is the GPU waiting for the CPU) and the end
++  // of the frame.
++  static constexpr uint8_t kGpuProfileIdle = uint8_t(GpuProfileSection::kCount);
++  static constexpr uint8_t kGpuProfileFrameEnd = kGpuProfileIdle + 1;
++  void GpuProfileBeginFrame();
++  void GpuProfileEndFrame();
++  void GpuProfileMark(uint8_t tag);
++  bool gpu_profile_enabled_ = false;
++  bool gpu_profile_dumping_ = false;
++  uint64_t gpu_profile_total_frames_ = 0;
++  bool gpu_profile_failed_ = false;
++  VkQueryPool gpu_profile_pool_ = VK_NULL_HANDLE;
++  double gpu_profile_period_ms_ = 0.0;
++  struct GpuProfileSlot {
++    uint32_t count = 0;
++    bool overflowed = false;
++    uint8_t tags[kGpuProfileMarksPerFrame];
++  };
++  std::unique_ptr<GpuProfileSlot[]> gpu_profile_slots_;
++  GpuProfileSlot* gpu_profile_slot_ = nullptr;
++  uint32_t gpu_profile_slot_index_ = 0;
++  GpuProfileSection gpu_profile_section_ = GpuProfileSection::kOther;
++  // Totals since the last report.
++  uint32_t gpu_profile_frames_ = 0;
++  uint32_t gpu_profile_frames_overflowed_ = 0;
++  uint32_t gpu_profile_frames_not_ready_ = 0;
++  double gpu_profile_ms_[size_t(GpuProfileSection::kCount) + 1] = {};
++  uint64_t gpu_profile_marks_[size_t(GpuProfileSection::kCount) + 1] = {};
++  uint64_t gpu_profile_draws_ = 0;
++  uint64_t gpu_profile_transfers_ = 0;
++  uint64_t gpu_profile_transfer_samples_ = 0;
++  uint64_t gpu_profile_resolves_ = 0;
++  uint64_t gpu_profile_resolve_samples_ = 0;
++  uint64_t gpu_profile_texture_loads_ = 0;
++  uint64_t gpu_profile_texture_load_texels_ = 0;
++  uint64_t gpu_profile_cpu_frames_ = 0;
++
+   bool frame_open_ = false;
+   // Tracks whether any draw in the current frame used an async placeholder
+   // graphics pipeline and may have produced incomplete output.
+diff --git a/include/rex/graphics/vulkan/deferred_command_buffer.h b/include/rex/graphics/vulkan/deferred_command_buffer.h
+index 9d2a848..fe9ac62 100644
+--- a/include/rex/graphics/vulkan/deferred_command_buffer.h
++++ b/include/rex/graphics/vulkan/deferred_command_buffer.h
+@@ -273,6 +273,15 @@ class DeferredCommandBuffer {
+     args.query_count = query_count;
+   }
+ 
++  void CmdVkWriteTimestamp(VkPipelineStageFlagBits pipeline_stage, VkQueryPool query_pool,
++                           uint32_t query) {
++    auto& args = *reinterpret_cast<ArgsVkWriteTimestamp*>(
++        WriteCommand(Command::kVkWriteTimestamp, sizeof(ArgsVkWriteTimestamp)));
++    args.pipeline_stage = pipeline_stage;
++    args.query_pool = query_pool;
++    args.query = query;
++  }
++
+   // pNext of all barriers must be null.
+   void CmdVkPipelineBarrier(VkPipelineStageFlags src_stage_mask,
+                             VkPipelineStageFlags dst_stage_mask, VkDependencyFlags dependency_flags,
+@@ -374,6 +383,7 @@ class DeferredCommandBuffer {
+     kVkPipelineBarrier,
+     kVkPushConstants,
+     kVkResetQueryPool,
++    kVkWriteTimestamp,
+     kVkSetBlendConstants,
+     kVkSetDepthBias,
+     kVkSetScissor,
+@@ -520,6 +530,12 @@ class DeferredCommandBuffer {
+     uint32_t query;
+   };
+ 
++  struct ArgsVkWriteTimestamp {
++    VkPipelineStageFlagBits pipeline_stage;
++    VkQueryPool query_pool;
++    uint32_t query;
++  };
++
+   struct ArgsVkResetQueryPool {
+     VkQueryPool query_pool;
+     uint32_t first_query;
+diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
+index 34f7033..59d535b 100644
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -14,6 +14,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <functional>
++#include <deque>
+ #include <memory>
+ #include <unordered_map>
+ 
+@@ -865,6 +866,26 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+ 
+   // Temporary storage for DumpRenderTargets.
+   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
++
++  // Resolving straight into the destination texture's image (see
++  // TextureCache::FindDirectResolveTarget).
++  bool TryResolveToTextureDirectly(const draw_util::ResolveInfo& resolve_info,
++                                   VulkanTextureCache& texture_cache);
++  // [is_depth][is_4x_msaa]
++  VkPipeline GetResolveToTexturePipeline(bool is_depth, bool is_msaa_4x);
++  VkDescriptorSet AllocateResolveToTextureDestSet();
++  VkDescriptorSetLayout resolve_to_texture_dest_layout_ = VK_NULL_HANDLE;
++  VkDescriptorPool resolve_to_texture_dest_pool_ = VK_NULL_HANDLE;
++  VkPipelineLayout resolve_to_texture_pipeline_layouts_[2] = {};
++  VkPipeline resolve_to_texture_pipelines_[2][2] = {};
++  bool resolve_to_texture_pipelines_tried_[2][2] = {};
++  bool resolve_to_texture_failed_ = false;
++  std::vector<VkDescriptorSet> resolve_to_texture_dest_sets_free_;
++  std::deque<std::pair<uint64_t, VkDescriptorSet>> resolve_to_texture_dest_sets_used_;
++  uint32_t resolve_to_texture_dest_sets_allocated_ = 0;
++  uint64_t resolve_to_texture_count_ = 0;
++  uint64_t resolve_to_buffer_count_ = 0;
++  uint64_t resolve_to_texture_report_frame_ = 0;
+   std::vector<DumpInvocation> dump_invocations_;
+   std::vector<ResolveCopyDispatch> direct_resolve_dispatches_;
+   uint64_t direct_resolve_attempt_count_ = 0;
+diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
+index 04856ee..977f099 100644
+--- a/include/rex/graphics/vulkan/texture_cache.h
++++ b/include/rex/graphics/vulkan/texture_cache.h
+@@ -193,6 +193,7 @@ class VulkanTextureCache final : public TextureCache {
+       kTransferDestination,
+       kGuestShaderSampled,
+       kSwapSampled,
++      kComputeWrite,
+     };
+ 
+     // Takes ownership of the image and its memory.
+@@ -319,6 +320,34 @@ class VulkanTextureCache final : public TextureCache {
+ 
+   const HostFormatPair& GetHostFormatPair(TextureKey key) const;
+ 
++ public:
++  // For a direct resolve: a view of the texture's base level to bind as a
++  // storage image, with the image moved to compute-write usage (the caller
++  // submits the barriers). Null if the texture can't be written that way.
++  // The texture is passed around as an opaque handle.
++  struct DirectResolveTarget {
++    void* texture = nullptr;
++    uint32_t base_address = 0;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t pitch = 0;
++    xenos::TextureFormat format = xenos::TextureFormat(0);
++    uint32_t endianness = 0;
++  };
++  bool FindDirectResolveTarget(uint32_t start_unscaled, uint32_t length_unscaled,
++                               DirectResolveTarget& target_out);
++  VkImageView UseTextureForDirectResolveWrite(const DirectResolveTarget& target);
++  void OnDirectResolve(const DirectResolveTarget& target, uint32_t start_unscaled,
++                       uint32_t length_unscaled) {
++    TextureCache::OnDirectResolve(*static_cast<Texture*>(target.texture), start_unscaled,
++                                  length_unscaled);
++  }
++  static bool IsDirectResolveFormat(xenos::TextureFormat format) {
++    return format == xenos::TextureFormat::k_8_8_8_8 || format == xenos::TextureFormat::k_24_8;
++  }
++
++ private:
++
+   void GetTextureUsageMasks(VulkanTexture::Usage usage, VkPipelineStageFlags& stage_mask,
+                             VkAccessFlags& access_mask, VkImageLayout& layout);
+   bool EnsureScaledResolveBufferAllocated(uint64_t start_scaled, uint64_t length_scaled);
 diff --git a/include/rex/input/ps5/ps5_input_driver.h b/include/rex/input/ps5/ps5_input_driver.h
 new file mode 100644
 index 0000000..3b37e1f
@@ -756,6 +1038,19 @@ index 0000000..e69cd69
 +
 +}  // namespace ui
 +}  // namespace rex
+diff --git a/include/rex/ui/vulkan/functions/device_1_0.inc b/include/rex/ui/vulkan/functions/device_1_0.inc
+index aa55a4a..d5ca45c 100644
+--- a/include/rex/ui/vulkan/functions/device_1_0.inc
++++ b/include/rex/ui/vulkan/functions/device_1_0.inc
+@@ -25,6 +25,8 @@ XE_UI_VULKAN_FUNCTION(vkCmdEndQuery)
+ XE_UI_VULKAN_FUNCTION(vkCmdPipelineBarrier)
+ XE_UI_VULKAN_FUNCTION(vkCmdPushConstants)
+ XE_UI_VULKAN_FUNCTION(vkCmdResetQueryPool)
++XE_UI_VULKAN_FUNCTION(vkCmdWriteTimestamp)
++XE_UI_VULKAN_FUNCTION(vkGetQueryPoolResults)
+ XE_UI_VULKAN_FUNCTION(vkCmdSetBlendConstants)
+ XE_UI_VULKAN_FUNCTION(vkCmdSetDepthBias)
+ XE_UI_VULKAN_FUNCTION(vkCmdSetScissor)
 diff --git a/include/rex/ui/vulkan/functions/instance_khr_display.inc b/include/rex/ui/vulkan/functions/instance_khr_display.inc
 new file mode 100644
 index 0000000..66e22c0
@@ -2455,7 +2750,7 @@ index 8f2fcb0..920069e 100644
    if (command_processor_) {
      command_processor_->Shutdown();
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index 76f5600..3c6cf63 100644
+index 76f5600..b9ea043 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
 @@ -10,6 +10,7 @@
@@ -2480,9 +2775,153 @@ index 76f5600..3c6cf63 100644
  const TextureCache::LoadShaderInfo TextureCache::load_shader_info_[kLoadShaderCount] = {
      // k8bpb
      {3, 4, 1, 4},
-@@ -396,6 +404,18 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
+@@ -349,6 +357,110 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_
+   shared_memory().RangeWrittenByGpu(start_unscaled, length_unscaled);
+ }
+ 
++bool TextureCache::DirectResolveRangesIntersect(const std::vector<DirectResolveRange>& ranges,
++                                                uint32_t start, uint32_t end) {
++  for (const DirectResolveRange& range : ranges) {
++    if (range.first < end && start < range.second) {
++      return true;
++    }
++  }
++  return false;
++}
++
++TextureCache::Texture* TextureCache::FindDirectResolveTarget(uint32_t start_unscaled,
++                                                             uint32_t length_unscaled) {
++  start_unscaled &= 0x1FFFFFFF;
++  uint32_t end_unscaled = start_unscaled + length_unscaled;
++  if (!length_unscaled ||
++      DirectResolveRangesIntersect(direct_resolve_blocked_ranges_, start_unscaled, end_unscaled)) {
++    return nullptr;
++  }
++  Texture* found = nullptr;
++  for (const auto& texture_pair : textures_) {
++    Texture& texture = *texture_pair.second;
++    TextureKey key = texture.key();
++    if (!key.scaled_resolve) {
++      continue;
++    }
++    uint32_t texture_start = key.base_page << 12;
++    uint32_t texture_end = texture_start + texture.GetGuestBaseSize();
++    if (texture_start >= end_unscaled || start_unscaled >= texture_end) {
++      continue;
++    }
++    // Only what the game is using now: older views of the same memory stay in
++    // the cache for a while.
++    if (texture.last_usage_submission_index() + 16 < current_submission_index_) {
++      continue;
++    }
++    if (found || key.dimension != xenos::DataDimension::k2DOrStacked ||
++        key.depth_or_array_size_minus_1 || key.mip_max_level || key.signed_separate ||
++        !texture.loaded_from_buffer_once || start_unscaled < texture_start ||
++        end_unscaled > texture_end) {
++      return nullptr;
++    }
++    found = &texture;
++  }
++  return found;
++}
++
++void TextureCache::OnDirectResolve(Texture& texture, uint32_t start_unscaled,
++                                   uint32_t length_unscaled) {
++  start_unscaled &= 0x1FFFFFFF;
++  uint32_t end_unscaled = start_unscaled + length_unscaled;
++  for (const auto& texture_pair : textures_) {
++    Texture& other = *texture_pair.second;
++    if (&other == &texture || !other.direct_resolve_current) {
++      continue;
++    }
++    uint32_t other_start = other.key().base_page << 12;
++    if (other_start < end_unscaled && start_unscaled < other_start + other.GetGuestBaseSize()) {
++      other.direct_resolve_current = false;
++    }
++  }
++  texture.direct_resolve_current = true;
++  // Keep the list short: the same few ranges are written every frame.
++  for (const DirectResolveRange& range : direct_resolve_stale_ranges_) {
++    if (range.first <= start_unscaled && end_unscaled <= range.second) {
++      return;
++    }
++  }
++  direct_resolve_stale_ranges_.emplace_back(start_unscaled, end_unscaled);
++}
++
++void TextureCache::OnBufferResolve(uint32_t start_unscaled, uint32_t length_unscaled) {
++  if (direct_resolve_stale_ranges_.empty()) {
++    return;
++  }
++  start_unscaled &= 0x1FFFFFFF;
++  uint32_t end_unscaled = start_unscaled + length_unscaled;
++  // What the buffer resolve covers is current in the buffer again.
++  std::vector<DirectResolveRange> remaining;
++  for (const DirectResolveRange& range : direct_resolve_stale_ranges_) {
++    if (range.first >= end_unscaled || start_unscaled >= range.second) {
++      remaining.push_back(range);
++      continue;
++    }
++    if (range.first < start_unscaled) {
++      remaining.emplace_back(range.first, start_unscaled);
++    }
++    if (end_unscaled < range.second) {
++      remaining.emplace_back(end_unscaled, range.second);
++    }
++  }
++  direct_resolve_stale_ranges_ = std::move(remaining);
++  for (const auto& texture_pair : textures_) {
++    Texture& texture = *texture_pair.second;
++    if (!texture.direct_resolve_current) {
++      continue;
++    }
++    uint32_t texture_start = texture.key().base_page << 12;
++    if (texture_start < end_unscaled &&
++        start_unscaled < texture_start + texture.GetGuestBaseSize()) {
++      texture.direct_resolve_current = false;
++    }
++  }
++}
++
+ uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle, uint32_t host_format_swizzle) {
+   uint32_t host_swizzle = 0;
+   for (uint32_t i = 0; i < 4; ++i) {
+@@ -373,6 +485,12 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
+   if (!outdated_mask) {
+     return false;
+   }
++  if (texture.direct_resolve_current) {
++    // The image was written by the resolve itself; the buffer is behind it.
++    auto global_lock = global_critical_region_.Acquire();
++    texture.MakeUpToDateAndWatch(global_lock);
++    return false;
++  }
+ 
+   bool base_outdated = false;
+   bool mips_outdated = false;
+@@ -395,7 +513,38 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
+   pending_range_count_out = 0;
  
    TextureKey texture_key = texture.key();
++  if (base_outdated && texture_key.scaled_resolve) {
++    texture.loaded_from_buffer_once = true;
++    uint32_t texture_start = texture_key.base_page << 12;
++    uint32_t texture_end = texture_start + texture.GetGuestBaseSize();
++    if (DirectResolveRangesIntersect(direct_resolve_stale_ranges_, texture_start, texture_end)) {
++      // Something reads memory a direct resolve skipped. This load gets old
++      // data; from now on resolves to this range go through the buffer.
++      if (!DirectResolveRangesIntersect(direct_resolve_blocked_ranges_, texture_start,
++                                        texture_end)) {
++        direct_resolve_blocked_ranges_.emplace_back(texture_start, texture_end);
++        ++direct_resolve_blocked_count_;
++        REXGPU_WARN(
++            "Direct resolve: {:08X}-{:08X} is read as a {}x{} format {} texture after being "
++            "resolved directly; using buffer resolves for it from now on",
++            texture_start, texture_end, texture_key.GetWidth(), texture_key.GetHeight(),
++            uint32_t(texture_key.format));
++      }
++    }
++  }
    if (base_outdated) {
 +    if (TextureLoadHook hook = texture_load_hook.load();
 +        hook && texture_key.dimension == xenos::DataDimension::k2DOrStacked && !texture_key.scaled_resolve) {
@@ -2559,6 +2998,786 @@ index ec0df7c..49ebfc9 100644
    }
  
    for (uint32_t i = block_first; i <= block_last; ++i) {
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 001f36b..6a072a8 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -46,6 +46,10 @@
+ #include <rex/ui/vulkan/presenter.h>
+ #include <rex/ui/vulkan/util.h>
+ 
++REXCVAR_DEFINE_BOOL(gpu_profile, false, "GPU/Vulkan",
++                    "Log where each frame's GPU time goes (draws, render target transfers, "
++                    "resolves, texture loads, swap), every 120 frames");
++
+ // Legacy backend compatibility aliases for shared readback controls.
+ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
+                     "Read render-to-texture results on the CPU")
+@@ -2289,6 +2293,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+     return;
+   }
+ 
++  GpuProfileEnter(GpuProfileSection::kSwap);
++
+   bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
+                                             REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
+                                             frame_used_async_placeholder_pipeline_;
+@@ -3594,6 +3600,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+ 
++  GpuProfileEnter(GpuProfileSection::kDraw);
++  ++gpu_profile_draws_;
++
+   const RegisterFile& regs = *register_file_;
+   (void)index_buffer_info;
+   auto draw_fail = [&](const char* stage) {
+@@ -4390,6 +4399,9 @@ bool VulkanCommandProcessor::IssueCopy() {
+     return false;
+   }
+ 
++  GpuProfileEnter(GpuProfileSection::kResolve);
++  GpuProfileCountResolve(0);
++
+   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+     uint32_t written_address, written_length;
+@@ -5160,11 +5172,16 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+     primitive_processor_->BeginSubmission();
+ 
+     texture_cache_->BeginSubmission(GetCurrentSubmission());
++
++    if (gpu_profile_slot_ && frame_open_) {
++      GpuProfileMark(uint8_t(gpu_profile_section_));
++    }
+   }
+ 
+   if (is_opening_frame) {
+     frame_open_ = true;
+     frame_used_async_placeholder_pipeline_ = false;
++    GpuProfileBeginFrame();
+ 
+     // Reset bindings that depend on transient data.
+     std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
+@@ -5229,11 +5246,157 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+   return true;
+ }
+ 
++void VulkanCommandProcessor::GpuProfileMark(uint8_t tag) {
++  GpuProfileSlot& slot = *gpu_profile_slot_;
++  if (slot.count >= kGpuProfileMarksPerFrame) {
++    slot.overflowed = true;
++    return;
++  }
++  deferred_command_buffer_.CmdVkWriteTimestamp(
++      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu_profile_pool_,
++      gpu_profile_slot_index_ * kGpuProfileMarksPerFrame + slot.count);
++  slot.tags[slot.count++] = tag;
++}
++
++VulkanCommandProcessor::GpuProfileSection VulkanCommandProcessor::GpuProfileEnter(
++    GpuProfileSection section) {
++  GpuProfileSection previous = gpu_profile_section_;
++  if (section == previous) {
++    return previous;
++  }
++  gpu_profile_section_ = section;
++  if (gpu_profile_slot_ && submission_open_ && frame_open_) {
++    GpuProfileMark(uint8_t(section));
++  }
++  return previous;
++}
++
++void VulkanCommandProcessor::GpuProfileBeginFrame() {
++  gpu_profile_slot_ = nullptr;
++  if (!REXCVAR_GET(gpu_profile) || gpu_profile_failed_) {
++    return;
++  }
++  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
++  if (gpu_profile_pool_ == VK_NULL_HANDLE) {
++    VkPhysicalDeviceProperties properties;
++    vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceProperties(
++        vulkan_device->physical_device(), &properties);
++    VkQueryPoolCreateInfo pool_info = {};
++    pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++    pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++    pool_info.queryCount = kGpuProfileSlots * kGpuProfileMarksPerFrame;
++    if (properties.limits.timestampPeriod <= 0.0f ||
++        dfn.vkCreateQueryPool(device, &pool_info, nullptr, &gpu_profile_pool_) != VK_SUCCESS) {
++      gpu_profile_pool_ = VK_NULL_HANDLE;
++      gpu_profile_failed_ = true;
++      REXGPU_WARN("GPU profile: timestamp queries are not available");
++      return;
++    }
++    gpu_profile_period_ms_ = double(properties.limits.timestampPeriod) * 1e-6;
++    gpu_profile_slots_ = std::make_unique<GpuProfileSlot[]>(kGpuProfileSlots);
++    REXGPU_WARN("GPU profile: on, timestamp period {} ns", properties.limits.timestampPeriod);
++  }
++
++  gpu_profile_slot_index_ = uint32_t(frame_current_ % kGpuProfileSlots);
++  GpuProfileSlot& slot = gpu_profile_slots_[gpu_profile_slot_index_];
++  // The frame that used this slot is kGpuProfileSlots frames old: finished.
++  if (slot.count >= 2) {
++    static uint64_t timestamps[kGpuProfileMarksPerFrame];
++    VkResult result = dfn.vkGetQueryPoolResults(
++        device, gpu_profile_pool_, gpu_profile_slot_index_ * kGpuProfileMarksPerFrame, slot.count,
++        sizeof(uint64_t) * slot.count, timestamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
++    if (result == VK_SUCCESS) {
++      ++gpu_profile_frames_;
++      gpu_profile_frames_overflowed_ += slot.overflowed;
++      for (uint32_t i = 0; i + 1 < slot.count; ++i) {
++        uint8_t tag = slot.tags[i];
++        if (tag > kGpuProfileIdle || timestamps[i + 1] < timestamps[i]) {
++          continue;
++        }
++        gpu_profile_ms_[tag] += double(timestamps[i + 1] - timestamps[i]) * gpu_profile_period_ms_;
++        ++gpu_profile_marks_[tag];
++      }
++    } else {
++      ++gpu_profile_frames_not_ready_;
++    }
++  }
++  ++gpu_profile_cpu_frames_;
++  gpu_profile_dumping_ = (++gpu_profile_total_frames_ % 1200) == 0;
++  if (gpu_profile_dumping_) {
++    REXGPU_WARN("GPU profile frame dump: frame {}", gpu_profile_total_frames_);
++  }
++  if (gpu_profile_frames_ >= 120) {
++    double frames = double(gpu_profile_frames_);
++    double cpu_frames = double(std::max(gpu_profile_cpu_frames_, uint64_t(1)));
++    auto ms = [&](GpuProfileSection section) { return gpu_profile_ms_[size_t(section)] / frames; };
++    auto marks = [&](GpuProfileSection section) {
++      return double(gpu_profile_marks_[size_t(section)]) / frames;
++    };
++    double total = 0.0;
++    for (size_t i = 0; i < size_t(GpuProfileSection::kCount); ++i) {
++      total += gpu_profile_ms_[i] / frames;
++    }
++    REXGPU_WARN(
++        "GPU profile, {} frames ({} over mark limit, {} unread): {:.2f} ms/frame = draw {:.2f} "
++        "({:.0f} runs) + transfer {:.2f} ({:.0f}) + resolve {:.2f} ({:.0f}) + texture load {:.2f} "
++        "({:.0f}) + swap {:.2f} + other {:.2f}; idle between submissions {:.2f} ({:.0f})",
++        gpu_profile_frames_, gpu_profile_frames_overflowed_, gpu_profile_frames_not_ready_, total,
++        ms(GpuProfileSection::kDraw), marks(GpuProfileSection::kDraw),
++        ms(GpuProfileSection::kTransfer), marks(GpuProfileSection::kTransfer),
++        ms(GpuProfileSection::kResolve), marks(GpuProfileSection::kResolve),
++        ms(GpuProfileSection::kTextureLoad), marks(GpuProfileSection::kTextureLoad),
++        ms(GpuProfileSection::kSwap), ms(GpuProfileSection::kOther),
++        gpu_profile_ms_[kGpuProfileIdle] / frames,
++        double(gpu_profile_marks_[kGpuProfileIdle]) / frames);
++    REXGPU_WARN(
++        "GPU profile, per frame: {:.0f} draws, {:.1f} transfers ({:.2f} M samples), {:.1f} "
++        "resolves ({:.2f} M samples), {:.1f} texture loads ({:.2f} M texels)",
++        double(gpu_profile_draws_) / cpu_frames, double(gpu_profile_transfers_) / cpu_frames,
++        double(gpu_profile_transfer_samples_) / cpu_frames * 1e-6,
++        double(gpu_profile_resolves_) / cpu_frames,
++        double(gpu_profile_resolve_samples_) / cpu_frames * 1e-6,
++        double(gpu_profile_texture_loads_) / cpu_frames,
++        double(gpu_profile_texture_load_texels_) / cpu_frames * 1e-6);
++    gpu_profile_frames_ = gpu_profile_frames_overflowed_ = gpu_profile_frames_not_ready_ = 0;
++    std::memset(gpu_profile_ms_, 0, sizeof(gpu_profile_ms_));
++    std::memset(gpu_profile_marks_, 0, sizeof(gpu_profile_marks_));
++    gpu_profile_draws_ = gpu_profile_transfers_ = gpu_profile_transfer_samples_ = 0;
++    gpu_profile_resolves_ = gpu_profile_resolve_samples_ = 0;
++    gpu_profile_texture_loads_ = gpu_profile_texture_load_texels_ = 0;
++    gpu_profile_cpu_frames_ = 0;
++  }
++
++  slot.count = 0;
++  slot.overflowed = false;
++  // No render pass is open when a frame opens.
++  deferred_command_buffer_.CmdVkResetQueryPool(
++      gpu_profile_pool_, gpu_profile_slot_index_ * kGpuProfileMarksPerFrame,
++      kGpuProfileMarksPerFrame);
++  gpu_profile_slot_ = &slot;
++  GpuProfileMark(uint8_t(gpu_profile_section_));
++}
++
++void VulkanCommandProcessor::GpuProfileEndFrame() {
++  if (gpu_profile_slot_ && submission_open_) {
++    GpuProfileMark(kGpuProfileFrameEnd);
++  }
++  gpu_profile_slot_ = nullptr;
++}
++
+ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+   const VkDevice device = vulkan_device->device();
+ 
++  if (is_swap && frame_open_) {
++    GpuProfileEndFrame();
++    gpu_profile_section_ = GpuProfileSection::kOther;
++  } else if (gpu_profile_slot_ && submission_open_ && frame_open_) {
++    GpuProfileMark(kGpuProfileIdle);
++  }
++
+   // Make sure everything needed for submitting exist.
+   if (submission_open_) {
+     if (fences_free_.empty()) {
+diff --git a/src/graphics/vulkan/deferred_command_buffer.cpp b/src/graphics/vulkan/deferred_command_buffer.cpp
+index b49e033..ad60ade 100644
+--- a/src/graphics/vulkan/deferred_command_buffer.cpp
++++ b/src/graphics/vulkan/deferred_command_buffer.cpp
+@@ -272,6 +272,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+                                 args.query_count);
+       } break;
+ 
++      case Command::kVkWriteTimestamp: {
++        auto& args = *reinterpret_cast<const ArgsVkWriteTimestamp*>(stream);
++        dfn.vkCmdWriteTimestamp(command_buffer, args.pipeline_stage, args.query_pool, args.query);
++      } break;
++
+       case Command::kVkSetBlendConstants: {
+         auto& args = *reinterpret_cast<const ArgsVkSetBlendConstants*>(stream);
+         dfn.vkCmdSetBlendConstants(command_buffer, args.blend_constants);
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 0298f06..56bd6e8 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <optional>
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -37,6 +38,12 @@
+ #include <rex/math.h>
+ #include <rex/ui/vulkan/util.h>
+ 
++REXCVAR_DEFINE_BOOL(resolve_to_texture, false, "GPU/Vulkan",
++                    "With resolution scaling, write a resolve straight into the texture the game "
++                    "then uses instead of copying it through the scaled resolve buffer. Much "
++                    "faster at high scales; falls back per texture when the memory is used "
++                    "another way");
++
+ REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
+                       "Vulkan render target implementation path")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+@@ -1162,6 +1169,44 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+     if (copy_shader != draw_util::ResolveCopyShaderIndex::kUnknown) {
+       const draw_util::ResolveCopyShaderInfo& copy_shader_info =
+           draw_util::resolve_copy_shader_info[size_t(copy_shader)];
++      if (command_processor_.GpuProfileDumping()) {
++        const draw_util::ResolveEdramInfo& source_info = resolve_info.IsCopyingDepth()
++                                                             ? resolve_info.depth_edram_info
++                                                             : resolve_info.color_edram_info;
++        REXGPU_WARN(
++            "dump resolve: shader {} {} src msaa {} fmt {} base {} pitch {} | {}x{} at {},{} | dest "
++            "fmt {} base {:08X} extent {:08X}+{:X} offset {},{} pitch {} height {} array {} "
++            "endian {} exp {}",
++            uint32_t(copy_shader), resolve_info.IsCopyingDepth() ? "depth" : "color",
++            uint32_t(source_info.msaa_samples), uint32_t(source_info.format),
++            uint32_t(source_info.base_tiles), uint32_t(source_info.pitch_tiles),
++            uint32_t(resolve_info.coordinate_info.width_div_8) * 8, resolve_info.height_div_8 * 8,
++            uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8) * 8,
++            uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8) * 8,
++            uint32_t(resolve_info.copy_dest_info.copy_dest_format), resolve_info.copy_dest_base,
++            resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
++            uint32_t(resolve_info.copy_dest_coordinate_info.offset_x_div_8) * 8,
++            uint32_t(resolve_info.copy_dest_coordinate_info.offset_y_div_8) * 8,
++            uint32_t(resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32) * 32,
++            uint32_t(resolve_info.copy_dest_coordinate_info.height_aligned_div_32) * 32,
++            uint32_t(resolve_info.copy_dest_info.copy_dest_array),
++            uint32_t(resolve_info.copy_dest_info.copy_dest_endian),
++            int32_t(resolve_info.copy_dest_info.copy_dest_exp_bias));
++      }
++      if (draw_resolution_scaled && GetPath() == Path::kHostRenderTargets &&
++          REXCVAR_GET(resolve_to_texture) && !resolve_to_texture_failed_ &&
++          TryResolveToTextureDirectly(resolve_info, texture_cache)) {
++        ++resolve_to_texture_count_;
++        if (!(resolve_to_texture_count_ & 0xFFF)) {
++          REXGPU_WARN("Direct resolve: {} to textures, {} through the buffer, {} ranges blocked",
++                      resolve_to_texture_count_, resolve_to_buffer_count_,
++                      texture_cache.direct_resolve_blocked_count());
++        }
++        written_address_out = resolve_info.copy_dest_extent_start;
++        written_length_out = resolve_info.copy_dest_extent_length;
++        copied = true;
++      } else {
++      ++resolve_to_buffer_count_;
+       bool direct_resolved = false;
+       if (GetPath() == Path::kHostRenderTargets) {
+         if (REXCVAR_GET(direct_host_resolve)) {
+@@ -1288,11 +1333,16 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+           // Invalidate textures and mark the range as scaled if needed.
+           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                             resolve_info.copy_dest_extent_length);
++          if (draw_resolution_scaled) {
++            texture_cache.OnBufferResolve(resolve_info.copy_dest_extent_start,
++                                          resolve_info.copy_dest_extent_length);
++          }
+           written_address_out = resolve_info.copy_dest_extent_start;
+           written_length_out = resolve_info.copy_dest_extent_length;
+           copied = true;
+         }
+       }
++      }
+     }
+   } else {
+     copied = true;
+@@ -4553,6 +4603,17 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+     const Transfer::Rectangle* resolve_clear_rectangle) {
+   assert_true(GetPath() == Path::kHostRenderTargets);
+ 
++  // Called for every draw; only time the ones that have something to do.
++  bool gpu_profile_any_work = render_target_resolve_clear_values && resolve_clear_rectangle;
++  for (uint32_t i = 0; i < render_target_count && !gpu_profile_any_work; ++i) {
++    gpu_profile_any_work = render_targets[i] && !render_target_transfers[i].empty();
++  }
++  std::optional<VulkanCommandProcessor::GpuProfileScope> gpu_profile_scope;
++  if (gpu_profile_any_work) {
++    gpu_profile_scope.emplace(command_processor_,
++                              VulkanCommandProcessor::GpuProfileSection::kTransfer);
++  }
++
+   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+   uint64_t current_submission = command_processor_.GetCurrentSubmission();
+   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
+@@ -5080,6 +5141,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+           assert_not_zero(transfer_invocation_rectangle_count);
+           for (uint32_t j = 0; j < transfer_invocation_rectangle_count; ++j) {
+             const Transfer::Rectangle& transfer_rectangle = transfer_invocation_rectangles[j];
++            command_processor_.GpuProfileCountTransfer(
++                uint64_t(transfer_rectangle.width_pixels) * transfer_rectangle.height_pixels *
++                draw_resolution_scale_x() * draw_resolution_scale_y()
++                << uint32_t(dest_rt_key.msaa_samples));
+             float transfer_rectangle_x0 = -1.0f + transfer_rectangle.x_pixels * pixels_to_ndc_x;
+             float transfer_rectangle_y0 = -1.0f + transfer_rectangle.y_pixels * pixels_to_ndc_y;
+             float transfer_rectangle_x1 =
+@@ -6019,6 +6084,326 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(const draw_util::ResolveInf
+   return DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+ }
+ 
++VkPipeline VulkanRenderTargetCache::GetResolveToTexturePipeline(bool is_depth, bool is_msaa_4x) {
++  VkPipeline& pipeline = resolve_to_texture_pipelines_[size_t(is_depth)][size_t(is_msaa_4x)];
++  bool& tried = resolve_to_texture_pipelines_tried_[size_t(is_depth)][size_t(is_msaa_4x)];
++  if (tried) {
++    return pipeline;
++  }
++  tried = true;
++  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
++
++  if (resolve_to_texture_dest_layout_ == VK_NULL_HANDLE) {
++    VkDescriptorSetLayoutBinding binding = {};
++    binding.binding = 0;
++    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++    binding.descriptorCount = 1;
++    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++    VkDescriptorSetLayoutCreateInfo layout_info = {};
++    layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
++    layout_info.bindingCount = 1;
++    layout_info.pBindings = &binding;
++    VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024};
++    VkDescriptorPoolCreateInfo pool_info = {};
++    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
++    pool_info.maxSets = 1024;
++    pool_info.poolSizeCount = 1;
++    pool_info.pPoolSizes = &pool_size;
++    if (dfn.vkCreateDescriptorSetLayout(device, &layout_info, nullptr,
++                                        &resolve_to_texture_dest_layout_) != VK_SUCCESS ||
++        dfn.vkCreateDescriptorPool(device, &pool_info, nullptr, &resolve_to_texture_dest_pool_) !=
++            VK_SUCCESS) {
++      resolve_to_texture_failed_ = true;
++      return VK_NULL_HANDLE;
++    }
++    for (uint32_t i = 0; i < 2; ++i) {
++      VkDescriptorSetLayout set_layouts[2] = {
++          i ? descriptor_set_layout_sampled_image_x2_ : descriptor_set_layout_sampled_image_,
++          resolve_to_texture_dest_layout_};
++      VkPushConstantRange push_constants = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(int32_t) * 8};
++      VkPipelineLayoutCreateInfo pipeline_layout_info = {};
++      pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
++      pipeline_layout_info.setLayoutCount = 2;
++      pipeline_layout_info.pSetLayouts = set_layouts;
++      pipeline_layout_info.pushConstantRangeCount = 1;
++      pipeline_layout_info.pPushConstantRanges = &push_constants;
++      if (dfn.vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr,
++                                     &resolve_to_texture_pipeline_layouts_[i]) != VK_SUCCESS) {
++        resolve_to_texture_failed_ = true;
++        return VK_NULL_HANDLE;
++      }
++    }
++  }
++
++  // The source is the render target at host resolution; the destination is
++  // the texture's base level. One invocation per host pixel.
++  std::string source = "#version 450\n#extension GL_EXT_samplerless_texture_functions : require\n";
++  source += is_msaa_4x ? "#define SOURCE texture2DMS\n" : "#define SOURCE texture2D\n";
++  source += is_depth ? "#define DEST_FORMAT r32f\n" : "#define DEST_FORMAT rgba8\n";
++  source += R"(
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(set = 0, binding = 0) uniform SOURCE xe_source;
++layout(set = 1, binding = 0, DEST_FORMAT) uniform writeonly image2D xe_dest;
++layout(push_constant) uniform PushConstants {
++  ivec2 source_offset;
++  ivec2 dest_offset;
++  ivec2 size;
++  // The first rows and columns of a scaled render target are not drawn to
++  // when the game uses the half-pixel offset: repeat the first drawn ones.
++  int source_min;
++  // Bit 0: swap red and blue. Bits 8-9: the sample to take (depth).
++  int flags;
++};
++void main() {
++  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(pixel, size))) {
++    return;
++  }
++  ivec2 source_pixel = max(pixel + source_offset, ivec2(source_min));
++)";
++  if (is_depth) {
++    source += is_msaa_4x
++                  ? "  vec4 value = vec4(texelFetch(xe_source, source_pixel, (flags >> 8) & 3).r);\n"
++                  : "  vec4 value = vec4(texelFetch(xe_source, source_pixel, 0).r);\n";
++  } else {
++    source += is_msaa_4x ? "  vec4 value = (texelFetch(xe_source, source_pixel, 0) + "
++                           "texelFetch(xe_source, source_pixel, 1) + "
++                           "texelFetch(xe_source, source_pixel, 2) + "
++                           "texelFetch(xe_source, source_pixel, 3)) * 0.25;\n"
++                         : "  vec4 value = texelFetch(xe_source, source_pixel, 0);\n";
++    source += "  if ((flags & 1) != 0) { value = value.bgra; }\n";
++  }
++  source += "  imageStore(xe_dest, pixel + dest_offset, value);\n}\n";
++
++  std::vector<uint32_t> spirv;
++  std::string error;
++  if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv, error)) {
++    REXGPU_ERROR("Direct resolve: shader (depth {}, 4x {}) failed to compile: {}", is_depth,
++                 is_msaa_4x, error);
++    return VK_NULL_HANDLE;
++  }
++  pipeline = ui::vulkan::util::CreateComputePipeline(
++      vulkan_device, resolve_to_texture_pipeline_layouts_[size_t(is_depth)], spirv.data(),
++      spirv.size() * sizeof(uint32_t));
++  if (pipeline == VK_NULL_HANDLE) {
++    REXGPU_ERROR("Direct resolve: failed to create the pipeline (depth {}, 4x {})", is_depth,
++                 is_msaa_4x);
++  }
++  return pipeline;
++}
++
++VkDescriptorSet VulkanRenderTargetCache::AllocateResolveToTextureDestSet() {
++  uint64_t completed_frame = command_processor_.GetCompletedFrame();
++  while (!resolve_to_texture_dest_sets_used_.empty() &&
++         resolve_to_texture_dest_sets_used_.front().first <= completed_frame) {
++    resolve_to_texture_dest_sets_free_.push_back(resolve_to_texture_dest_sets_used_.front().second);
++    resolve_to_texture_dest_sets_used_.pop_front();
++  }
++  VkDescriptorSet set = VK_NULL_HANDLE;
++  if (!resolve_to_texture_dest_sets_free_.empty()) {
++    set = resolve_to_texture_dest_sets_free_.back();
++    resolve_to_texture_dest_sets_free_.pop_back();
++  } else {
++    if (resolve_to_texture_dest_sets_allocated_ >= 1024) {
++      return VK_NULL_HANDLE;
++    }
++    const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++    VkDescriptorSetAllocateInfo allocate_info = {};
++    allocate_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++    allocate_info.descriptorPool = resolve_to_texture_dest_pool_;
++    allocate_info.descriptorSetCount = 1;
++    allocate_info.pSetLayouts = &resolve_to_texture_dest_layout_;
++    if (vulkan_device->functions().vkAllocateDescriptorSets(vulkan_device->device(),
++                                                            &allocate_info, &set) != VK_SUCCESS) {
++      return VK_NULL_HANDLE;
++    }
++    ++resolve_to_texture_dest_sets_allocated_;
++  }
++  resolve_to_texture_dest_sets_used_.emplace_back(command_processor_.GetCurrentFrame(), set);
++  return set;
++}
++
++bool VulkanRenderTargetCache::TryResolveToTextureDirectly(
++    const draw_util::ResolveInfo& resolve_info, VulkanTextureCache& texture_cache) {
++  bool is_depth = resolve_info.IsCopyingDepth();
++  const draw_util::ResolveEdramInfo& edram_info =
++      is_depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
++  const reg::RB_COPY_DEST_INFO& dest_info = resolve_info.copy_dest_info;
++
++  // What the two shaders can do: 8-bit color (averaging all samples) and
++  // 24-bit fixed-point depth (one sample), from a 1x or 4x render target, to
++  // a texture of the matching format.
++  if (edram_info.format_is_64bpp || edram_info.format != 0 ||
++      (edram_info.msaa_samples != xenos::MsaaSamples::k1X &&
++       edram_info.msaa_samples != xenos::MsaaSamples::k4X)) {
++    return false;
++  }
++  bool is_msaa_4x = edram_info.msaa_samples == xenos::MsaaSamples::k4X;
++  xenos::TextureFormat dest_format = xenos::TextureFormat(dest_info.copy_dest_format);
++  if (dest_format != (is_depth ? xenos::TextureFormat::k_24_8 : xenos::TextureFormat::k_8_8_8_8) ||
++      dest_info.copy_dest_array || dest_info.copy_dest_slice || dest_info.copy_dest_exp_bias ||
++      uint32_t(dest_info.copy_dest_endian) > 3) {
++    return false;
++  }
++  xenos::CopySampleSelect sample_select = resolve_info.rb_copy_control.copy_sample_select;
++  uint32_t depth_sample = 0;
++  if (is_msaa_4x) {
++    if (is_depth) {
++      switch (sample_select) {
++        case xenos::CopySampleSelect::k1:
++          depth_sample = 1;
++          break;
++        case xenos::CopySampleSelect::k2:
++        case xenos::CopySampleSelect::k23:
++          depth_sample = 2;
++          break;
++        case xenos::CopySampleSelect::k3:
++          depth_sample = 3;
++          break;
++        default:
++          break;
++      }
++    } else if (sample_select != xenos::CopySampleSelect::k0123) {
++      return false;
++    }
++  }
++
++  // The destination texture.
++  VulkanTextureCache::DirectResolveTarget target;
++  if (!texture_cache.FindDirectResolveTarget(resolve_info.copy_dest_extent_start,
++                                             resolve_info.copy_dest_extent_length, target)) {
++    return false;
++  }
++  uint32_t dest_pitch = uint32_t(resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32) * 32;
++  uint32_t texture_base = target.base_address;
++  uint32_t dest_base = resolve_info.copy_dest_base & 0x1FFFFFFF;
++  if (target.format != dest_format || target.endianness != uint32_t(dest_info.copy_dest_endian) ||
++      target.pitch != dest_pitch || !dest_pitch || dest_base < texture_base) {
++    return false;
++  }
++  // Rows of a tiled texture are stored in blocks of 32: a destination that
++  // starts a whole number of blocks into the texture starts at that row.
++  uint32_t dest_base_offset = dest_base - texture_base;
++  uint32_t dest_block_bytes = dest_pitch * 4 * 32;
++  if (dest_base_offset % dest_block_bytes) {
++    return false;
++  }
++  uint32_t dest_x = uint32_t(resolve_info.copy_dest_coordinate_info.offset_x_div_8) * 8;
++  uint32_t dest_y = dest_base_offset / (dest_pitch * 4) +
++                    uint32_t(resolve_info.copy_dest_coordinate_info.offset_y_div_8) * 8;
++  uint32_t texture_width = target.width, texture_height = target.height;
++  if (dest_x >= texture_width || dest_y >= texture_height) {
++    return false;
++  }
++  uint32_t width = std::min(uint32_t(resolve_info.coordinate_info.width_div_8) * 8,
++                            texture_width - dest_x);
++  uint32_t height = std::min(resolve_info.height_div_8 * 8, texture_height - dest_y);
++
++  // The source render target: one must own the whole region.
++  uint32_t dump_base, dump_row_length_used, dump_rows, dump_pitch;
++  resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
++  GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
++                                 dump_rectangles_);
++  if (dump_rectangles_.size() != 1) {
++    return false;
++  }
++  const ResolveCopyDumpRectangle& rectangle = dump_rectangles_.front();
++  if (!rectangle.render_target || rectangle.row_first || rectangle.row_first_start ||
++      rectangle.rows != dump_rows) {
++    return false;
++  }
++  auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
++  RenderTargetKey rt_key = vulkan_rt.key();
++  if (bool(rt_key.is_depth) != is_depth || rt_key.resource_format != 0 ||
++      rt_key.msaa_samples != edram_info.msaa_samples ||
++      rt_key.GetPitchTiles() != edram_info.pitch_tiles || edram_info.base_tiles < rt_key.base_tiles) {
++    return false;
++  }
++  uint32_t tile_width = xenos::kEdramTileWidthSamples >> uint32_t(is_msaa_4x);
++  uint32_t tile_height = xenos::kEdramTileHeightSamples >> uint32_t(is_msaa_4x);
++  uint32_t base_delta_tiles = edram_info.base_tiles - rt_key.base_tiles;
++  uint32_t source_x = (base_delta_tiles % edram_info.pitch_tiles) * tile_width +
++                      uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8) * 8;
++  uint32_t source_y = (base_delta_tiles / edram_info.pitch_tiles) * tile_height +
++                      uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8) * 8;
++
++  VkPipeline pipeline = GetResolveToTexturePipeline(is_depth, is_msaa_4x);
++  if (pipeline == VK_NULL_HANDLE) {
++    return false;
++  }
++  VkDescriptorSet dest_set = AllocateResolveToTextureDestSet();
++  if (dest_set == VK_NULL_HANDLE) {
++    return false;
++  }
++  VkImageView dest_view = texture_cache.UseTextureForDirectResolveWrite(target);
++  if (dest_view == VK_NULL_HANDLE) {
++    return false;
++  }
++
++  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++  VkDescriptorImageInfo dest_image_info = {};
++  dest_image_info.imageView = dest_view;
++  dest_image_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++  VkWriteDescriptorSet dest_write = {};
++  dest_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++  dest_write.dstSet = dest_set;
++  dest_write.descriptorCount = 1;
++  dest_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++  dest_write.pImageInfo = &dest_image_info;
++  vulkan_device->functions().vkUpdateDescriptorSets(vulkan_device->device(), 1, &dest_write, 0,
++                                                    nullptr);
++
++  command_processor_.PushImageMemoryBarrier(
++      vulkan_rt.image(),
++      ui::vulkan::util::InitializeSubresourceRange(
++          is_depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
++                   : VK_IMAGE_ASPECT_COLOR_BIT),
++      vulkan_rt.current_stage_mask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++      vulkan_rt.current_access_mask(), VK_ACCESS_SHADER_READ_BIT, vulkan_rt.current_layout(),
++      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++  vulkan_rt.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
++                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++
++  uint32_t scale_x = draw_resolution_scale_x(), scale_y = draw_resolution_scale_y();
++  struct {
++    int32_t source_offset[2];
++    int32_t dest_offset[2];
++    int32_t size[2];
++    int32_t source_min;
++    int32_t flags;
++  } constants;
++  // The shader's pixel index is relative to the rectangle being copied.
++  constants.source_offset[0] = int32_t(source_x * scale_x);
++  constants.source_offset[1] = int32_t(source_y * scale_y);
++  constants.dest_offset[0] = int32_t(dest_x * scale_x);
++  constants.dest_offset[1] = int32_t(dest_y * scale_y);
++  constants.size[0] = int32_t(width * scale_x);
++  constants.size[1] = int32_t(height * scale_y);
++  constants.source_min = edram_info.fill_half_pixel_offset ? int32_t(std::min(scale_x, scale_y) >> 1) : 0;
++  constants.flags = int32_t(uint32_t(dest_info.copy_dest_swap) | (depth_sample << 8));
++
++  DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
++  VkPipelineLayout pipeline_layout = resolve_to_texture_pipeline_layouts_[size_t(is_depth)];
++  command_processor_.BindExternalComputePipeline(pipeline);
++  VkDescriptorSet sets[2] = {vulkan_rt.GetDescriptorSetTransferSource(), dest_set};
++  command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 2,
++                                         sets, 0, nullptr);
++  command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                                    sizeof(constants), &constants);
++  command_processor_.SubmitBarriers(true);
++  command_buffer.CmdVkDispatch((uint32_t(constants.size[0]) + 7) / 8,
++                               (uint32_t(constants.size[1]) + 7) / 8, 1);
++
++  // Other views of this memory are now out of date, and so is the buffer.
++  texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
++                                    resolve_info.copy_dest_extent_length);
++  texture_cache.OnDirectResolve(target, resolve_info.copy_dest_extent_start,
++                                resolve_info.copy_dest_extent_length);
++  return true;
++}
++
+ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
+                                                 uint32_t dump_rows, uint32_t dump_pitch) {
+   assert_true(GetPath() == Path::kHostRenderTargets);
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index ecbd940..c40e952 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -1174,6 +1174,10 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
+   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
+   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+   image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++  if (key.scaled_resolve && IsDirectResolveFormat(key.format)) {
++    // Written by direct resolves as a storage image.
++    image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++  }
+   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   image_create_info.queueFamilyIndexCount = 0;
+   image_create_info.pQueueFamilyIndices = nullptr;
+@@ -1218,6 +1222,23 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
+   TextureKey texture_key = vulkan_texture.key();
+ 
++  VulkanCommandProcessor::GpuProfileScope gpu_profile_scope(
++      command_processor_, VulkanCommandProcessor::GpuProfileSection::kTextureLoad);
++  command_processor_.GpuProfileCountTextureLoad(
++      uint64_t(texture_key.GetWidth()) * texture_key.GetHeight() *
++      (texture_key.scaled_resolve ? draw_resolution_scale_x() * draw_resolution_scale_y() : 1));
++  if (command_processor_.GpuProfileDumping()) {
++    REXGPU_WARN(
++        "dump texture load: base {:08X} mips {:08X} {}x{}x{} dim {} fmt {} pitch {} tiled {} "
++        "packed {} mipmax {} signed {} scaled {} load base {} mips {}",
++        uint32_t(texture_key.base_page) << 12, uint32_t(texture_key.mip_page) << 12,
++        texture_key.GetWidth(), texture_key.GetHeight(), texture_key.GetDepthOrArraySize(),
++        uint32_t(texture_key.dimension), uint32_t(texture_key.format), uint32_t(texture_key.pitch),
++        uint32_t(texture_key.tiled), uint32_t(texture_key.packed_mips),
++        uint32_t(texture_key.mip_max_level), uint32_t(texture_key.signed_separate),
++        uint32_t(texture_key.scaled_resolve), load_base, load_mips);
++  }
++
+   // Get the pipeline.
+   const HostFormatPair& host_format_pair = GetHostFormatPair(texture_key);
+   bool host_format_is_signed;
+@@ -3229,6 +3250,11 @@ void VulkanTextureCache::GetTextureUsageMasks(VulkanTexture::Usage usage,
+       access_mask = VK_ACCESS_SHADER_READ_BIT;
+       layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+       break;
++    case VulkanTexture::Usage::kComputeWrite:
++      stage_mask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++      access_mask = VK_ACCESS_SHADER_WRITE_BIT;
++      layout = VK_IMAGE_LAYOUT_GENERAL;
++      break;
+     case VulkanTexture::Usage::kSwapSampled:
+       // The swap texture is likely to be used only for the presentation
+       // post-processing passes, and not during emulation where it'd be used in
+@@ -3240,6 +3266,50 @@ void VulkanTextureCache::GetTextureUsageMasks(VulkanTexture::Usage usage,
+   }
+ }
+ 
++bool VulkanTextureCache::FindDirectResolveTarget(uint32_t start_unscaled, uint32_t length_unscaled,
++                                                 DirectResolveTarget& target_out) {
++  Texture* texture = TextureCache::FindDirectResolveTarget(start_unscaled, length_unscaled);
++  if (!texture) {
++    return false;
++  }
++  TextureKey key = texture->key();
++  target_out.texture = texture;
++  target_out.base_address = key.base_page << 12;
++  target_out.width = key.GetWidth();
++  target_out.height = key.GetHeight();
++  target_out.pitch = uint32_t(key.pitch) << 5;
++  target_out.format = key.format;
++  target_out.endianness = uint32_t(key.endianness);
++  return true;
++}
++
++VkImageView VulkanTextureCache::UseTextureForDirectResolveWrite(
++    const DirectResolveTarget& target) {
++  VulkanTexture& vulkan_texture = *static_cast<VulkanTexture*>(static_cast<Texture*>(target.texture));
++  TextureKey key = vulkan_texture.key();
++  if (!key.scaled_resolve || !IsDirectResolveFormat(key.format)) {
++    return VK_NULL_HANDLE;
++  }
++  VkImageView view = vulkan_texture.GetView(false, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA, false);
++  if (view == VK_NULL_HANDLE) {
++    return VK_NULL_HANDLE;
++  }
++  vulkan_texture.MarkAsUsed();
++  VulkanTexture::Usage old_usage = vulkan_texture.SetUsage(VulkanTexture::Usage::kComputeWrite);
++  if (old_usage != VulkanTexture::Usage::kComputeWrite) {
++    VkPipelineStageFlags src_stage_mask, dst_stage_mask;
++    VkAccessFlags src_access_mask, dst_access_mask;
++    VkImageLayout old_layout, new_layout;
++    GetTextureUsageMasks(old_usage, src_stage_mask, src_access_mask, old_layout);
++    GetTextureUsageMasks(VulkanTexture::Usage::kComputeWrite, dst_stage_mask, dst_access_mask,
++                         new_layout);
++    command_processor_.PushImageMemoryBarrier(
++        vulkan_texture.image(), ui::vulkan::util::InitializeSubresourceRange(), src_stage_mask,
++        dst_stage_mask, src_access_mask, dst_access_mask, old_layout, new_layout);
++  }
++  return view;
++}
++
+ xenos::ClampMode VulkanTextureCache::NormalizeClampMode(xenos::ClampMode clamp_mode) const {
+   if (clamp_mode == xenos::ClampMode::kClampToHalfway) {
+     // No GL_CLAMP (clamp to half edge, half border) equivalent in Vulkan, but
 diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
 index 3ea3535..90cf66d 100644
 --- a/src/input/CMakeLists.txt

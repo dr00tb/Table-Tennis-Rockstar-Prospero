@@ -41,14 +41,13 @@ struct Row {
 std::vector<Row> DefaultRows() {
   return {
       {"resolution", "3D RESOLUTION",
-       // No 3840x2160 choice: measured on a PS5 (not Pro), a match runs at
-       // about 43 frames per second there and so plays at three-quarter
-       // speed; the GPU is the limit. 1440p holds 60. The runtime flags still
-       // exist for experiments (ps5/README.md).
+       // 3840x2160 needs resolve_to_texture (set in main.cpp): without it a
+       // match costs about 20 ms of GPU time a frame on a PS5 and plays in
+       // slow motion; with it, about 8.5 ms.
        "The size the game is drawn at before it is scaled to the screen. Higher is sharper. "
        "Applies after restarting the game.",
-       {"720p", "1440p"},
-       {"1280 X 720 (ORIGINAL)", "2560 X 1440"},
+       {"720p", "1440p", "4k"},
+       {"1280 X 720 (ORIGINAL)", "2560 X 1440", "3840 X 2160"},
        0, true},
       {"aa", "ANTI-ALIASING",
        "Smooths jagged edges in the finished picture. Applies after restarting the game.",
@@ -108,9 +107,7 @@ void SetFlag(const char* name, const std::string& value) {
 
 void Apply(const std::string& key, const std::string& value) {
   if (key == "resolution") {
-    // "4k" was a choice in builds before the first release; it is read as
-    // the highest one there is now.
-    const char* scale = value == "1440p" || value == "4k" ? "2" : "1";
+    const char* scale = value == "4k" ? "3" : value == "1440p" ? "2" : "1";
     SetFlag("resolution_scale", scale);
     SetFlag("draw_resolution_scale_x", scale);
     SetFlag("draw_resolution_scale_y", scale);
@@ -246,7 +243,6 @@ SettingsPage::SettingsPage(rex::ui::ImGuiDrawer* drawer)
   auto values = settings_store::Parse(ReadFile());
   for (auto& row : state_->rows) {
     std::string saved = values[row.key];
-    if (saved == "4k") saved = "1440p";  // see Apply
     for (size_t i = 0; i < row.values.size(); ++i) {
       if (saved == row.values[i]) row.selected = int(i);
     }

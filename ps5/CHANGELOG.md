@@ -3,6 +3,16 @@
 Versions of the PS5 port, newest first. The Windows project this is forked
 from has its own history in the root `CHANGELOG.md`.
 
+## Unreleased
+
+- **3840x2160 rendering**, as a third choice under 3D RESOLUTION. It was left
+  out of 0.1.0 because a match ran at about 43 frames per second. A GPU
+  profiler added to the renderer (`--gpu_profile=true`) showed where the time
+  went: 14 of 20 ms a frame were spent copying each finished pass through the
+  scaled resolve buffer before the game could sample it. Those passes are now
+  written straight into their texture (`resolve_to_texture`, on by default),
+  and a 4K match frame costs about 8.4 ms of GPU time on a PS5.
+
 ## 0.1.0
 
 First public version, based on the Windows project's v1.6.0 and ReXGlue SDK

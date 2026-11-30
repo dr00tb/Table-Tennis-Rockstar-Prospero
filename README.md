@@ -19,7 +19,7 @@ executable, as any recompilation is, and is useless without the disc's data.
 It runs on a PS5 with a homebrew launcher:
 
 - picture, sound and controller, with matches at 60 frames per second
-- a settings page in the game's OPTIONS menu: 3D resolution up to 2560x1440,
+- a settings page in the game's OPTIONS menu: 3D resolution up to 3840x2160,
   anti-aliasing, button icons
 - PlayStation button icons in menus and tutorials
 - the offline main menu (no Xbox LIVE entry) with QUIT GAME

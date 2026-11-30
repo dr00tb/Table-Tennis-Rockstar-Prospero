@@ -66,6 +66,11 @@ void ApplyGameFlags() {
   // gone with this setting). The price is a short hitch the first time a
   // pipeline is needed.
   rex::cvar::SetFlagByName("async_shader_compilation", "false");
+  // Above 720p, a finished pass is written straight into the texture the game
+  // then samples, instead of through the scaled resolve buffer (three or four
+  // full-screen copies, 39 times a frame in a match). Measured on a PS5 at
+  // 3840x2160: 20.2 ms of GPU time a frame without, 8.4 ms with.
+  rex::cvar::SetFlagByName("resolve_to_texture", "true");
 #if REX_PLATFORM_PS5  // a Linux test host loads the GPU code as a plugin
   rex::graphics::shared_memory_unwatch_block_log2 = 4;
   rex::graphics::shared_memory_watch_whole_block = true;
