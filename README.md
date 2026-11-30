@@ -9,8 +9,10 @@ the Windows recompilation, with the game's runtime ported to the console.
 > problems with the PS5 build to the Windows project. For the Windows game,
 > its installer and its features, use that project and its README.
 
-**No game files are included.** The game code is generated on your machine
-from your own Xbox 360 disc image, and the game data is extracted from it.
+**No game data is included**, here or in the releases: you add it from your
+own Xbox 360 disc image. The source in this repository contains nothing of the
+game. The prebuilt program on the releases page is built from the game's
+executable, as any recompilation is, and is useless without the disc's data.
 
 ## Status
 
@@ -28,9 +30,23 @@ a tournament has been played. Known problems and what is not ported from the
 Windows build (photo mode, achievements, online play, the CAS and FSR
 filters) are listed in [ps5/README.md](ps5/README.md).
 
-## Build
+## Install
 
-On Linux x86_64, with your own USA/Europe retail disc image:
+With your own USA/Europe retail disc image and Python 3.9 or newer, on any
+computer:
+
+1. Download `TableTennisRecompiled-PS5-<version>.zip` from the
+   [releases page](https://github.com/dr00tb/Table-Tennis-Rockstar-Prospero/releases)
+   and unpack it.
+2. In the unpacked folder, run
+   `python3 add-game-data.py --iso /path/to/TableTennis.iso`. It checks the
+   image and writes the game data (about 7 GB) into `PPSA99911/game`.
+3. Copy the `PPSA99911` folder to `/data/homebrew/` on the console and start
+   it from a homebrew launcher.
+
+## Build it yourself
+
+On Linux x86_64, from the same disc image:
 
 ```sh
 git clone -b prospero https://github.com/dr00tb/Table-Tennis-Rockstar-Prospero

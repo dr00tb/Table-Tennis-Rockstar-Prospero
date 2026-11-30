@@ -11,9 +11,10 @@ problems".
 > [davidptrssvea/Table-Tennis-Rockstar-PC](https://github.com/davidptrssvea/Table-Tennis-Rockstar-PC).
 > Please do not report problems with it to that project.
 
-Like the Windows build, nothing from the game is distributed: the game code is
-generated on your machine from your own disc image, and the game data is
-extracted from it into the title folder.
+Nothing of the game is in this repository: the game code is generated from
+your own disc image, and the game data is extracted from it into the title
+folder. The releases page also has a prebuilt package (the program, without
+any game data) for those who do not want to build; see "Release package".
 
 ## How it is built
 
@@ -70,6 +71,27 @@ dist/ps5/PPSA99911/
 
 Individual steps: `cmake --build build/ps5 --target tabletennis_ps5`,
 `ps5/tools/link-package.sh`, `ps5/tools/extract_game.py --iso PATH`.
+
+## Release package
+
+`.github/workflows/ps5-release.yml` builds the package on the releases page
+when a `ps5-vX.Y.Z` tag is pushed:
+
+    ps5/tools/ci-setup-ubuntu.sh                  # build tools, Ubuntu 24.04
+    ps5/build.sh --xex /input/default.xex         # the program alone, no game data
+    ps5/tools/package-release.sh X.Y.Z            # TableTennisRecompiled-PS5-X.Y.Z.zip
+
+The archive holds the title folder without `game`, `add-game-data.py` with
+the disc and menu scripts it runs (`ps5/release/`, `ps5/tools/`,
+`project/tools/`), the license texts and `SOURCES.txt`, which names the exact
+commits the program was built from. The packaging step fails if anything from
+the disc is in the tree.
+
+The build needs the disc's `default.xex`, which is not on GitHub: the job
+runs on the maintainer's own runner (label `table-tennis-ps5`), where the
+file is mounted read-only. A fork cannot run the workflow as it is; point
+`runs-on` at a runner of your own that has your `default.xex` at
+`/input/default.xex`, or build with `ps5/build.sh --iso`.
 
 ## Run
 

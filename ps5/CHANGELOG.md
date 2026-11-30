@@ -6,8 +6,10 @@ from has its own history in the root `CHANGELOG.md`.
 ## 0.1.0
 
 First public version, based on the Windows project's v1.6.0 and ReXGlue SDK
-v0.10.0. Source only: the title is built on your machine from your own disc
-image (`ps5/build.sh`), and no game file is distributed.
+v0.10.0. The release has a prebuilt package: unpack it, add the game data
+from your own disc image with `add-game-data.py`, and copy the folder to the
+console. No game data is distributed. Building it all yourself from the disc
+image (`ps5/build.sh`) works as before.
 
 What works, on a PS5 with a homebrew launcher:
 

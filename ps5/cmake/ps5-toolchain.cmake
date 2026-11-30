@@ -32,7 +32,8 @@ find_program(CMAKE_RANLIB NAMES llvm-ranlib REQUIRED)
 
 # Same target options as the SDK fork's own compiler wrapper, plus the console CPU (Zen 2). IEEE denormals:
 # the PS5 target default assumes a flush-to-zero MXCSR that titles do not have.
-set(_ps5_flags "-fvisibility-nodllstorageclass=default -isysroot ${PS5_SDK_ROOT} -fno-stack-protector -fno-plt -femulated-tls -fdenormal-fp-math=ieee -march=znver2")
+# include/ holds the one libc header the SDK lacks (see endian.h there).
+set(_ps5_flags "-isystem ${CMAKE_CURRENT_LIST_DIR}/include -fvisibility-nodllstorageclass=default -isysroot ${PS5_SDK_ROOT} -fno-stack-protector -fno-plt -femulated-tls -fdenormal-fp-math=ieee -march=znver2")
 set(CMAKE_C_FLAGS_INIT "${_ps5_flags} -isystem ${PS5_SDK_ROOT}/target/include")
 # The sie-ps5 target defaults to no exceptions and no RTTI.
 set(CMAKE_CXX_FLAGS_INIT "${_ps5_flags} -fexceptions -funwind-tables -frtti -isystem ${PS5_SDK_ROOT}/target/include/c++/v1 -isystem ${PS5_SDK_ROOT}/target/include")

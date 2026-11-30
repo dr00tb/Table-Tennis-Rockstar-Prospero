@@ -1,0 +1,102 @@
+# Builds the prebuilt PS5 package and attaches it to a GitHub release.
+#
+# The program has the game's code compiled in, so the build needs the disc's
+# default.xex. That file is not in this repository or on GitHub: the job runs
+# on the maintainer's own runner, where it is mounted read-only at /input.
+# Forks cannot run this; build with ps5/build.sh from your own disc instead.
+#
+# Triggers: pushing a tag ps5-vX.Y.Z publishes the release; a manual run
+# builds the package and keeps it as a workflow artifact only.
+name: PS5 release
+
+on:
+  push:
+    tags: ['ps5-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to stamp on the package (no release is made)
+        default: 0.0.0-test
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ps5-release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.repository == 'dr00tb/Table-Tennis-Rockstar-Prospero'
+    runs-on: table-tennis-ps5
+    timeout-minutes: 300
+    env:
+      # Kept between runs on the runner's cache volume.
+      PS5_TOOLING_ROOT: /cache/UnleashedRecomp-Prospero
+      REXSDK_DIR: /cache/rexglue-ps5-src
+      # The PS5 toolchain checkout this version is built with (GPL-3.0, not vendored).
+      PS5_TOOLING_REPOSITORY: https://github.com/Nazky/UnleashedRecomp-Prospero
+      PS5_TOOLING_COMMIT: 156630c0efaad0f64935569446954fcec9c183ce
+      TT_REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - name: Version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ $GITHUB_REF == refs/tags/ps5-v* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/ps5-v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Git for the checkout
+        run: |
+          command -v git >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq git; }
+
+      - uses: actions/checkout@v4
+
+      - name: Build tools
+        run: bash ps5/tools/ci-setup-ubuntu.sh
+
+      - name: PS5 toolchain checkout
+        run: |
+          if [[ ! -d $PS5_TOOLING_ROOT/.git ]]; then
+            git init -q "$PS5_TOOLING_ROOT"
+            git -C "$PS5_TOOLING_ROOT" remote add origin "$PS5_TOOLING_REPOSITORY"
+          fi
+          git -C "$PS5_TOOLING_ROOT" fetch -q --depth 1 origin "$PS5_TOOLING_COMMIT"
+          git -C "$PS5_TOOLING_ROOT" checkout -q FETCH_HEAD
+
+      - name: Build
+        run: ps5/build.sh --xex /input/default.xex --jobs 10
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash ps5/tools/package-release.sh "$VERSION" "$RUNNER_TEMP/release"
+
+      - name: Keep the package (manual run)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TableTennisRecompiled-PS5-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/release/*
+          retention-days: 7
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Release notes: this version's section of the PS5 changelog.
+          awk -v v="## $VERSION" '$0 == v {on = 1; next} /^## / {on = 0} on' ps5/CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          [[ -s $RUNNER_TEMP/notes.md ]] || echo "Table Tennis Recompiled for PS5 $VERSION" > "$RUNNER_TEMP/notes.md"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* --verify-tag \
+              --title "Table Tennis Recompiled for PS5 $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
