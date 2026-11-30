@@ -41,13 +41,14 @@ struct Row {
 std::vector<Row> DefaultRows() {
   return {
       {"resolution", "3D RESOLUTION",
-       // Measured on a PS5 (not Pro): 1440p holds 60 in a match, 4K runs at
-       // about 43 and so plays at three-quarter speed; the GPU is the limit.
-       "The size the game is drawn at before it is scaled to the screen. 2560 X 1440 is the "
-       "sharpest that runs at full speed on a PS5. 3840 X 2160 is too much for it: matches play "
-       "in slow motion. Applies after restarting the game.",
-       {"720p", "1440p", "4k"},
-       {"1280 X 720 (ORIGINAL)", "2560 X 1440", "3840 X 2160 (SLOW)"},
+       // No 3840x2160 choice: measured on a PS5 (not Pro), a match runs at
+       // about 43 frames per second there and so plays at three-quarter
+       // speed; the GPU is the limit. 1440p holds 60. The runtime flags still
+       // exist for experiments (ps5/README.md).
+       "The size the game is drawn at before it is scaled to the screen. Higher is sharper. "
+       "Applies after restarting the game.",
+       {"720p", "1440p"},
+       {"1280 X 720 (ORIGINAL)", "2560 X 1440"},
        0, true},
       {"aa", "ANTI-ALIASING",
        "Smooths jagged edges in the finished picture. Applies after restarting the game.",
@@ -107,7 +108,9 @@ void SetFlag(const char* name, const std::string& value) {
 
 void Apply(const std::string& key, const std::string& value) {
   if (key == "resolution") {
-    const char* scale = value == "4k" ? "3" : value == "1440p" ? "2" : "1";
+    // "4k" was a choice in builds before the first release; it is read as
+    // the highest one there is now.
+    const char* scale = value == "1440p" || value == "4k" ? "2" : "1";
     SetFlag("resolution_scale", scale);
     SetFlag("draw_resolution_scale_x", scale);
     SetFlag("draw_resolution_scale_y", scale);
@@ -242,8 +245,10 @@ SettingsPage::SettingsPage(rex::ui::ImGuiDrawer* drawer)
     : ImGuiDialog(drawer), state_(std::make_unique<State>()) {
   auto values = settings_store::Parse(ReadFile());
   for (auto& row : state_->rows) {
+    std::string saved = values[row.key];
+    if (saved == "4k") saved = "1440p";  // see Apply
     for (size_t i = 0; i < row.values.size(); ++i) {
-      if (values[row.key] == row.values[i]) row.selected = int(i);
+      if (saved == row.values[i]) row.selected = int(i);
     }
   }
   // Settings that may have been given in rex_args.txt show what is in effect.

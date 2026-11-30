@@ -17,8 +17,8 @@ from your own Xbox 360 disc image, and the game data is extracted from it.
 It runs on a PS5 with a homebrew launcher:
 
 - picture, sound and controller, with matches at 60 frames per second
-- a settings page in the game's OPTIONS menu: 3D resolution up to 2560x1440
-  at full speed, anti-aliasing, button icons
+- a settings page in the game's OPTIONS menu: 3D resolution up to 2560x1440,
+  anti-aliasing, button icons
 - PlayStation button icons in menus and tutorials
 - the offline main menu (no Xbox LIVE entry) with QUIT GAME
 - any button skips the startup movies

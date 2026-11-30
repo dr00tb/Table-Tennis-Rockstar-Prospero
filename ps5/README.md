@@ -114,7 +114,7 @@ OPTIONS in the main menu and in the pause menu has a **PS5 OPTIONS** entry
 
 | Setting | Choices | Notes |
 |---|---|---|
-| 3D resolution | 1280x720, 2560x1440, 3840x2160 | after a restart. Measured on a PS5: 1440p holds 60 FPS in a match; 4K runs at about 43 and plays in slow motion (the GPU is the limit) |
+| 3D resolution | 1280x720, 2560x1440 | after a restart. 1440p holds 60 FPS in a match on a PS5 |
 | Anti-aliasing | off, FXAA, FXAA Extreme | after a restart |
 | Button icons | PlayStation, Xbox | at once |
 | Skip intro with any button | on, off | at once |
@@ -166,7 +166,11 @@ outside its allowlist on this branch; that is expected.
   off, see `src/main.cpp`), which can hitch briefly the first time a scene or
   effect appears. With it on, a turquoise box covers the top of the picture
   as a match starts.
-- 3840x2160 rendering is too slow on a PS5 (see Settings).
+- No 3840x2160 rendering: measured on a PS5, a match then runs at about 43
+  frames per second and plays in slow motion (the GPU is the limit), so the
+  settings page does not offer it. To try it anyway, for instance on a PS5
+  Pro, put `--resolution_scale=3`, `--draw_resolution_scale_x=3` and
+  `--draw_resolution_scale_y=3` in `rex_args.txt`.
 - Little beyond Training and the start of a tournament has been played;
   long sessions and languages other than English are untested.
 

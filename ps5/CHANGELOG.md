@@ -14,7 +14,7 @@ What works, on a PS5 with a homebrew launcher:
 - The game starts and plays with picture, sound and a DualSense (with
   rumble). Matches run at 60 frames per second.
 - **PS5 OPTIONS** in the game's OPTIONS menu (main menu and pause menu): 3D
-  resolution (1280x720, 2560x1440, 3840x2160), anti-aliasing (FXAA),
+  resolution (1280x720 or 2560x1440), anti-aliasing (FXAA),
   button icons, intro skip. Saved between starts.
 - PlayStation button icons in menus, the HUD and the tutorials.
 - The offline main menu: no Xbox LIVE entry, and QUIT GAME returns to the
@@ -25,8 +25,9 @@ What works, on a PS5 with a homebrew launcher:
 
 Known problems:
 
-- 3840x2160 rendering is too slow on a PS5: matches run at about 43 frames
-  per second and so play in slow motion. 2560x1440 runs at full speed.
+- No 3840x2160 rendering: on a PS5 a match then runs at about 43 frames per
+  second and plays in slow motion, so the settings page stops at 2560x1440,
+  which runs at full speed.
 - A new scene or effect can hitch briefly the first time it appears, while
   its graphics pipelines are compiled.
 - Offline only. Not ported from the Windows build: photo mode, achievements,
