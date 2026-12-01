@@ -211,11 +211,12 @@ outside its allowlist on this branch; that is expected.
   online play, updater. Ported: the offline main menu with QUIT GAME, the
   intro skip, PlayStation button icons, the CAS and FSR output filters, and
   a settings page (below).
-- A frame rate choice. The game advances 1/60 s per frame, so any other rate
-  plays in fast or slow motion. The console host has the
-  game's required edits (offline sign-in answers, tolerated null calls), the
-  intro skip and 60 FPS pacing; `--intro_skip=false` and `--game_language=fr`
-  (`de`, `es`, `it`) are available in `rex_args.txt`.
+- 120 FPS in a match. FRAME RATE 120 runs the game at the right speed,
+  but a 4K match frame still needs more than 8.3 ms of the GPU emulation
+  thread, and 120 Hz output works only with VRR off. The console host has
+  the game's required edits (offline sign-in answers, tolerated null calls)
+  and the intro skip; `--intro_skip=false` and `--game_language=fr` (`de`,
+  `es`, `it`) are available in `rex_args.txt`.
 - The rest of the Linux port's SDK patches (async submission, larger EDRAM,
   integer scaling, texture packs, networking). Only its small runtime fixes
   are included; see `sdk-patches/README.md`.

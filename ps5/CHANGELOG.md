@@ -3,7 +3,7 @@
 Versions of the PS5 port, newest first. The Windows project this is forked
 from has its own history in the root `CHANGELOG.md`.
 
-## Unreleased
+## 0.4.0
 
 - **A 3840x2160 match holds 60 frames per second.** It ran at about 56, so
   the TV repeated a frame every second or so. The GPU command thread was the
