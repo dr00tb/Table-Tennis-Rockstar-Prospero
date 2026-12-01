@@ -3,6 +3,24 @@
 Versions of the PS5 port, newest first. The Windows project this is forked
 from has its own history in the root `CHANGELOG.md`.
 
+## Unreleased
+
+- **FRAME RATE in PS5 OPTIONS: 60 or 120.** The game derives its time step
+  from the refresh rate the system reports (it ran at 1/50 s on 50 Hz
+  consoles), so reporting 120 makes it step 1/120 s; the frame pacer and the
+  display mode follow the same setting. 30 fps movies are paced to stay at
+  real speed at 120 (a native edit to the Bink player). Not yet useful in a
+  match: a 4K match frame takes about 18 ms of CPU time, most of it
+  write-watch (memory protection) work, against the 8.3 ms 120 needs. The
+  display offers 120 Hz only with VRR off for now.
+- Fixed: opening PS5 OPTIONS overwrote SHARPENING / SCALING with the button
+  icon choice, and leaving it saved Bilinear over a saved CAS or FSR.
+- `--gpu_profile=true` now separates clears from transfers, counts resolve
+  samples and times the presenter's pass to the screen.
+- `--host_msaa_at_scale=false` draws the game's 4x MSAA passes with one sample
+  at 1440p and 4K. Measured on a PS5: 0.45 ms less GPU time a frame and a
+  flicker at the bottom of the net, so it stays off by default.
+
 ## 0.3.0
 
 - **CAS and FSR output filters**, as SHARPENING / SCALING in PS5 OPTIONS

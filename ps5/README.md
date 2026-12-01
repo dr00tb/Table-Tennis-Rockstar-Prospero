@@ -141,6 +141,7 @@ OPTIONS in the main menu and in the pause menu has a **PS5 OPTIONS** entry
 | 3D resolution | 1280x720, 2560x1440, 3840x2160 | after a restart. All three hold 60 FPS in a match on a PS5 |
 | Anti-aliasing | off, FXAA, FXAA Extreme | after a restart |
 | Sharpening / scaling | Bilinear, CAS, FSR | after a restart. How the picture is scaled to the screen: FSR 1 for 720p and 1440p, CAS to sharpen at any size |
+| Frame rate | 60, 120 | after a restart. At 120 the game steps 1/120 s a frame, as it stepped 1/50 s on a 50 Hz console. Needs 120 Hz output on the console and the TV (with VRR off for now), and a match does not hold 120 yet: see the changelog |
 | Button icons | PlayStation, Xbox | at once |
 | Skip intro with any button | on, off | at once |
 
@@ -150,6 +151,8 @@ OPTIONS in the main menu and in the pause menu has a **PS5 OPTIONS** entry
 |---|---|
 | `--frame_stats=true` | every five seconds in the log: frames per second, time per frame, memory-protection changes and write faults per frame |
 | `--watch_experiment=true` | with the above: a different write-watch setting in each window, to re-tune `src/main.cpp` |
+| `--gpu_profile=true` | every 120 frames in the log: the GPU time of a frame by kind of work (draws, render target transfers, clears, resolves, texture loads, swap), and the presenter's own pass to the screen |
+| `--host_msaa_at_scale=false` | at 2560x1440 and 3840x2160, draws the game's 4x MSAA passes with one sample instead of four: less GPU time, edges less smooth. An experiment to compare with `--gpu_profile=true` |
 | L3 + R3 + touch pad click | a ten-second sampling profile of every runtime thread in `diagnostics/profile`; read it with `tools/read_profile.py DIR` |
 | `--ps5_thread_dump_seconds=N` | every N seconds, each thread's stack in `diagnostics/threads`, for a hang; read with `tools/read_thread_dump.py` |
 | `-DTT_PS5_HEAP_DEBUG=ON` (cmake) | red zones and a quarantine on every allocation, reported in `diagnostics/heap_debug.log` |

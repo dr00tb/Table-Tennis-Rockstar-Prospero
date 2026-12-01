@@ -21,6 +21,7 @@
 #include <rex/graphics/shared_memory.h>
 #include <rex/memory/utils.h>
 #include <rex/platform.h>
+#include <rex/ui/flags.h>  // video_mode_refresh_rate
 
 #include "../../project/src/game_language.h"
 #include "console_settings.h"
@@ -114,16 +115,42 @@ extern "C" void __imp__Tabletennis_XamShowSigninUI_Hook(PPCContext& ctx, uint8_t
 
 namespace tabletennis::pacing {
 
+namespace {
+
+// The game advances one fixed step per frame, and the step is
+// 1 / round(XGetVideoMode().RefreshRate): shShell::Init (sub_82228F30) stores
+// the rounded refresh rate as the game's frame rate, and the match world
+// (sub_823D6650, sub_8227E660) puts the RAGE timer in fixed-step mode at that
+// rate. The runtime answers XGetVideoMode from video_mode_refresh_rate, so
+// releasing frames at that same rate is what keeps the game at real speed:
+// 60 by default, 120 when PS5 OPTIONS chooses it. Read every frame, because
+// the display code may lower the flag to 60 when the screen has no 120 Hz
+// mode; the clamp and rounding are the kernel's and the game's
+// (xboxkrnl_video.cpp GetConfiguredVideoModeRefreshRate, shShell::Init).
+std::chrono::nanoseconds FrameInterval() {
+  const double hz = std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
+  const auto rate = static_cast<int64_t>(hz + 0.5);
+  return std::chrono::nanoseconds(1'000'000'000LL / rate);
+}
+
+}  // namespace
+
 void BeforeSwap() {
   using clock = std::chrono::steady_clock;
-  static constexpr auto kFrame = std::chrono::nanoseconds(1'000'000'000 / 60);
+  const auto frame = FrameInterval();
   // Only the render thread calls this.
   static clock::time_point deadline = clock::now();
+  static auto logged_frame = std::chrono::nanoseconds(0);
   const auto now = clock::now();
+  if (frame != logged_frame) {
+    logged_frame = frame;
+    REXLOG_INFO("Frame pacing: {:.0f} frames per second",
+                1e9 / static_cast<double>(frame.count()));
+  }
 
   // Optional report: frames per second, how much of each frame the game used
-  // before asking to swap (above 16.7 ms it cannot hold 60), and the memory
-  // protection work the GPU emulation caused.
+  // before asking to swap (above 16.7 ms it cannot hold 60, above 8.3 ms it
+  // cannot hold 120), and the memory protection work the GPU emulation caused.
   static clock::time_point window_start = now;
   static clock::time_point last_return = now;
   static uint32_t frames = 0;
@@ -185,12 +212,12 @@ void BeforeSwap() {
     }
   }
 
-  deadline += kFrame;
+  deadline += frame;
   if (deadline > now) {
     std::this_thread::sleep_until(deadline);
   } else {
     ++late_frames;
-    if (now - deadline > 4 * kFrame) {
+    if (now - deadline > 4 * frame) {
       // Far behind (loading): start a new schedule instead of rushing frames.
       deadline = now;
     }

@@ -411,5 +411,17 @@
         "insert": "\t// PC PORT: runs once per frame while a match is being played (intro, serve,\n\t// points, transitions) and not in front-end menus (including the menu's\n\t// demo match), loading or pause: the \"in a match\" signal.\n\ttabletennis::pc::SetGameplay(true);\n"
       }
     ]
+  },
+  {
+    "name": "sub_82420F90",
+    "input_sha256": "31e2e449a8c3154aaf4bdb1d53acff3e9f89b438b7404530423488a093757031",
+    "output_sha256": "c97031d79c4a94ca84409858c7b591be9d2249cd02b0dcab911b4ec3de4cfffe",
+    "edits": [
+      {
+        "offset": 2840,
+        "delete": 52,
+        "insert": "\t// 120 FPS: a movie slower than the display advanced on every 2nd call\n\t// (the counter at 0x826066F4 is 1 after an advance), which assumes a\n\t// 60 Hz display; at 120 Hz a 30 fps movie played twice as fast. Advance\n\t// every round(refresh / movie fps) calls instead, never fewer than the\n\t// original 2, so every case the game handled at 60 Hz (and at 50 Hz with\n\t// 25 fps movies) is unchanged. f13 = refresh rate, f9 = movie fps.\n\t{\n\t\tconst double tt_ratio = ctx.f9.f64 > 0.0 ? ctx.f13.f64 / ctx.f9.f64 : 2.0;\n\t\tconst int32_t tt_period = tt_ratio > 2.5 && tt_ratio < 16.0 ? int32_t(tt_ratio + 0.5) : 2;\n\t\tctx.cr6.compare<int32_t>(ctx.r11.s32, tt_period - 1, ctx.xer);\n\t}\n"
+      }
+    ]
   }
 ]

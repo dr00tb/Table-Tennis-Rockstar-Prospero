@@ -70,6 +70,19 @@ std::vector<Row> DefaultRows() {
        {"true", "false"},
        {"ON", "OFF"},
        0, false},
+      // The game steps 1/refresh s per frame (shShell::Init takes its frame
+      // rate from XGetVideoMode), so this sets the refresh rate the runtime
+      // reports, and the host pacer (game_hooks.cpp) releases frames at the
+      // same rate. A frame that misses 1/120 s plays slower than real time,
+      // as one that misses 1/60 s does at 60.
+      {"framerate", "FRAME RATE",
+       "120 runs the game at 120 frames per second, at normal speed. It needs a display that "
+       "accepts 120 Hz and 120 Hz output on in the PS5's screen settings; without one the game "
+       "stays at 60. Holding 120 needs a lower 3D resolution than 3840 X 2160. Applies after "
+       "restarting the game.",
+       {"60", "120"},
+       {"60 (ORIGINAL)", "120"},
+       0, true},
   };
 }
 
@@ -123,6 +136,8 @@ void Apply(const std::string& key, const std::string& value) {
     SetFlag("present_effect", value);
   } else if (key == "button_prompts" || key == "intro_skip") {
     SetFlag(key.c_str(), value);
+  } else if (key == "framerate") {
+    SetFlag("video_mode_refresh_rate", value == "120" ? "120" : "60");
   }
 }
 
@@ -256,8 +271,15 @@ SettingsPage::SettingsPage(rex::ui::ImGuiDrawer* drawer)
     }
   }
   // Settings that may have been given in rex_args.txt show what is in effect.
-  state_->rows[2].selected = prompts::PlayStation() ? 0 : 1;
-  state_->rows[3].selected = rex::cvar::GetFlagByName("intro_skip") == "false" ? 1 : 0;
+  // Looked up by key: fixed indexes went stale when a row was added above them.
+  auto row = [this](const char* key) -> Row& {
+    for (auto& r : state_->rows) {
+      if (std::strcmp(r.key, key) == 0) return r;
+    }
+    return state_->rows.front();  // not reached: every key below is in DefaultRows
+  };
+  row("button_prompts").selected = prompts::PlayStation() ? 0 : 1;
+  row("intro_skip").selected = rex::cvar::GetFlagByName("intro_skip") == "false" ? 1 : 0;
 }
 
 SettingsPage::~SettingsPage() {
@@ -356,7 +378,7 @@ void SettingsPage::OnDraw(ImGuiIO& io) {
   dl->AddText(font, 20 * s, {x + 28 * s, y + 400 * s}, IM_COL32(220, 220, 220, 255),
               state_->rows[state_->row].help, nullptr, 864 * s);
   text(18 * s, x + 28 * s, y + 500 * s, IM_COL32(190, 190, 190, 255),
-       "* AFTER RESTARTING THE GAME     |     THE GAME RUNS AT 60 FRAMES PER SECOND");
+       "* AFTER RESTARTING THE GAME");
 
   dl->AddRectFilled({x, y + 535 * s}, {r, y + 583 * s}, IM_COL32(205, 208, 210, 255));
   const auto ink = IM_COL32(20, 22, 25, 255);
