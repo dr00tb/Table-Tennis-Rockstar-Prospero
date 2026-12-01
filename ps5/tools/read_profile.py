@@ -28,7 +28,9 @@ import sys
 REPO = Path(__file__).resolve().parents[2]
 LOAD_BASE = 0x400000
 IDLE = ('condition_variable', 'PosixConditionBase::Wait', 'rex::thread::Sleep', 'sem_', 'nanosleep',
-        'this_thread::sleep', 'BeforeSwap')
+        'this_thread::sleep', 'BeforeSwap',
+        # The command processor's spin while the ring buffer is empty.
+        'MaybeYield')
 
 # samples.bin: header, then fixed-size records (src/core/thread_dump_ps5.cpp).
 FILE_MAGIC = 0x3252444852505454  # "TTPRHDR2"

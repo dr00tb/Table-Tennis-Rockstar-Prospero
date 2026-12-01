@@ -157,6 +157,10 @@ void BeforeSwap() {
   static uint32_t late_frames = 0;
   static std::chrono::nanoseconds work{0};
   static std::chrono::nanoseconds worst_work{0};
+#if REX_PLATFORM_PS5  // the Linux test host turns it on with --gpu_slow_frames
+  // The command processor's slow-frame report goes with these statistics.
+  rex::graphics::gpu_slow_frame_report.store(REXCVAR_GET(frame_stats), std::memory_order_relaxed);
+#endif
   if (REXCVAR_GET(frame_stats)) {
     const auto frame_work = now - last_return;
     work += frame_work;
@@ -234,7 +238,7 @@ void BeforeSwap() {
           REXLOG_INFO(
               "Frame stats, write-watch hashing: {} pages hashed; per frame {:.1f} compared, "
               "{:.2f} changed, {:.1f} out of date, {:.1f} uploaded, {:.3f} ms; requests {:.1f} "
-              "compared, {:.2f} changed, {:.1f} skipped, {:.0f} KB, ~{:.3f} ms; {:.1f} assumed changed; {} "
+              "compared, {:.2f} changed, {:.1f} skipped, {:.0f} KB, {:.3f} ms; {:.1f} assumed changed; {} "
               "promoted, {} watched again (unchanged), {} watched "
               "again (GPU-written); hot pages not hashed: {} GPU-written, {} no room",
               hashed, double(checked) / frames, double(changed) / frames,

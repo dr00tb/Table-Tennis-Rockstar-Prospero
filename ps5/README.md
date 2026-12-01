@@ -149,7 +149,7 @@ OPTIONS in the main menu and in the pause menu has a **PS5 OPTIONS** entry
 
 | Option | What it gives |
 |---|---|
-| `--frame_stats=true` | every five seconds in the log: frames per second, time per frame, memory-protection changes and write faults per frame |
+| `--frame_stats=true` | every five seconds in the log: frames per second, time per frame, memory-protection changes and write faults per frame. Also, at most once a second, a `Slow GPU frames` line when the GPU emulation thread took more than 16.7 ms of work for a frame (`--gpu_slow_frame_ms` changes that): what those frames did, next to the average of all frames (draws, resolves, compared and uploaded memory, protections, faults, texture loads, new pipelines, time waiting for the game) |
 | `--watch_experiment=true` | with the above: a different write-watch setting in each window, to re-tune `src/main.cpp` |
 | `--gpu_profile=true` | every 120 frames in the log: the GPU time of a frame by kind of work (draws, render target transfers, clears, resolves, texture loads, swap), and the presenter's own pass to the screen |
 | `--host_msaa_at_scale=false` | at 2560x1440 and 3840x2160, draws the game's 4x MSAA passes with one sample instead of four: less GPU time, edges less smooth. An experiment to compare with `--gpu_profile=true` |

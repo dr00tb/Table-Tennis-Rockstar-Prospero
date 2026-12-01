@@ -13,6 +13,15 @@ from has its own history in the root `CHANGELOG.md`.
   hashing, `--write_watch_hash`, on by default), and the thread no longer
   zero-fills each recorded command or allocates per draw. Work per match
   frame went from about 17.5 ms to about 4.5 ms.
+- Fewer frame-rate dips in a 4K match: the GPU command thread compares
+  hashed memory with AVX2 and without the global lock, copies and uploads a
+  hashed page in one pass, times itself with the CPU's tick counter instead
+  of a system call, and looks up resolve targets among the few textures
+  that can be one. It went from about 86% to 75% busy in a match.
+- `--frame_stats=true` also logs, once a second, what slow GPU-thread
+  frames did ("Slow GPU frames": draws, comparisons, uploads, protection
+  changes, faults, texture loads, pipelines created, time waiting for the
+  game).
 - **Graphics pipelines are compiled once, not at every start.** The
   runtime's pipeline storage (`cache/shaders`) never grew past the first
   session on the console: its appends were dropped, because the file was
