@@ -4909,10 +4909,24 @@ index b49e033..7fb0565 100644
    header.command = command;
    header.arguments_size_elements = uint32_t(arguments_size_elements);
 diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
-index 91ac08f..6cd331c 100644
+index 91ac08f..65c30f4 100644
 --- a/src/graphics/vulkan/pipeline_cache.cpp
 +++ b/src/graphics/vulkan/pipeline_cache.cpp
-@@ -3288,8 +3288,9 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
+@@ -702,6 +702,13 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+            pipeline_storage_file_);
+   }
+ 
++  // Both streams were last read from: C requires a positioning call between
++  // input and output on the same stream, and the PS5's C library drops the
++  // storage writer's appends without one (the pipeline file kept the first
++  // session's 25 descriptions while every later session compiled ~120 again).
++  rex::filesystem::Seek(shader_storage_file_, 0, SEEK_END);
++  rex::filesystem::Seek(pipeline_storage_file_, 0, SEEK_END);
++
+   shader_storage_cache_root_ = cache_root;
+   shader_storage_title_id_ = title_id;
+ 
+@@ -3288,8 +3295,9 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
        multisample_state.pSampleMask = &sample_mask;
      }
    } else {

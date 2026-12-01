@@ -193,7 +193,8 @@ outside its allowlist on this branch; that is expected.
 
 - Pipelines are compiled when first needed (`async_shader_compilation` is
   off, see `src/main.cpp`), which can hitch briefly the first time a scene or
-  effect appears. With it on, a turquoise box covers the top of the picture
+  effect appears. They are kept in `cache/shaders` and built during boot at
+  the next start, so this happens once per scene, not at every start. With it on, a turquoise box covers the top of the picture
   as a match starts.
 - 3840x2160 depends on `resolve_to_texture` (on by default): each finished
   pass is written straight into the texture the game samples next. If

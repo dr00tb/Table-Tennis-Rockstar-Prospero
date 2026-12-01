@@ -13,6 +13,14 @@ from has its own history in the root `CHANGELOG.md`.
   hashing, `--write_watch_hash`, on by default), and the thread no longer
   zero-fills each recorded command or allocates per draw. Work per match
   frame went from about 17.5 ms to about 4.5 ms.
+- **Graphics pipelines are compiled once, not at every start.** The
+  runtime's pipeline storage (`cache/shaders`) never grew past the first
+  session on the console: its appends were dropped, because the file was
+  written after being read without a seek in between. Every start compiled
+  the same ~125 pipelines again, as hitches of 75-175 ms at character select,
+  at the start of a match and at new effects. Now the second start builds
+  them all during boot (about 0.5 s, under the splash) and compiles only the
+  odd new one during play.
 - The L3 + R3 + touch pad profiler works again: no file I/O in its signal
   handler (a match dropped to about 1 frame per second while it ran), and
   each build gets an id, so `read_profile.py` symbolizes against the right
