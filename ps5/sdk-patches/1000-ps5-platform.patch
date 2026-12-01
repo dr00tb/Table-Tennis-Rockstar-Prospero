@@ -221,7 +221,7 @@ index ac6b056..da40eb7 100644
    // from a device loss.
    void OnHostGpuLossFromAnyThread(bool is_responsible);
 diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
-index d26cd4f..b1bde24 100644
+index d26cd4f..cdca572 100644
 --- a/include/rex/graphics/pipeline/texture/cache.h
 +++ b/include/rex/graphics/pipeline/texture/cache.h
 @@ -21,6 +21,7 @@
@@ -273,7 +273,19 @@ index d26cd4f..b1bde24 100644
     protected:
      // If track_usage is false, the texture won't be added to the LRU list.
      explicit Texture(TextureCache& texture_cache, const TextureKey& key, bool track_usage = true);
-@@ -605,6 +626,22 @@ class TextureCache {
+@@ -561,6 +582,11 @@ class TextureCache {
+                           PendingSharedMemoryRange* pending_ranges_out,
+                           size_t& pending_range_count_out);
+   bool CommitPreparedTextureLoad(const PendingTextureLoad& pending_load);
++  // RequestTextures' lists, kept between calls: it runs for most draws, and
++  // allocating them each time showed in the GPU thread's profile.
++  std::vector<PendingTextureLoad> request_pending_texture_loads_;
++  std::vector<PendingSharedMemoryRange> request_pending_shared_memory_ranges_;
++  std::vector<std::pair<uint32_t, uint32_t>> request_pending_shared_memory_range_pairs_;
+ 
+   void UpdateTexturesTotalHostMemoryUsage(uint64_t add, uint64_t subtract);
+ 
+@@ -605,6 +631,22 @@ class TextureCache {
  
    std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
  
@@ -297,7 +309,7 @@ index d26cd4f..b1bde24 100644
  
    Texture* texture_used_first_ = nullptr;
 diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
-index 4d85a2b..a520f3c 100644
+index 4d85a2b..4e8c6b9 100644
 --- a/include/rex/graphics/shared_memory.h
 +++ b/include/rex/graphics/shared_memory.h
 @@ -10,6 +10,7 @@
@@ -308,7 +320,7 @@ index 4d85a2b..a520f3c 100644
  #include <cstdint>
  #include <mutex>
  #include <utility>
-@@ -23,6 +24,14 @@ namespace rex::graphics {
+@@ -23,6 +24,59 @@ namespace rex::graphics {
  // Manages memory for unconverted textures, resolve targets, vertex and index
  // buffers that can be accessed from shaders with Xenon physical addresses, with
  // system page size granularity.
@@ -320,9 +332,156 @@ index 4d85a2b..a520f3c 100644
 +// instead of only the uploaded pages.
 +extern std::atomic<bool> shared_memory_watch_whole_block;
 +
++// Counters of write-watch hashing (the write_watch_hash cvar), for a host's
++// frame statistics: totals since the last read, which resets them (exchange),
++// except hashed_pages, the pages hashed now.
++struct SharedMemoryHashStats {
++  std::atomic<uint32_t> hashed_pages{0};
++  // Pages that started being compared instead of watched.
++  std::atomic<uint64_t> promoted{0};
++  // Pages watched again: unchanged (or unused) for long, or written by the
++  // GPU (a resolve, memexport), which then never get hashed again.
++  std::atomic<uint64_t> demoted_unchanged{0};
++  std::atomic<uint64_t> demoted_gpu_written{0};
++  // Requests (vertex, index, texture data) that read hashed pages: the bytes
++  // requested are compared with the copy at once, so a buffer the CPU wrote
++  // since the frame start is uploaded as a write fault would have made it.
++  std::atomic<uint64_t> request_checks{0};
++  std::atomic<uint64_t> request_changed{0};
++  // Requests to hashed pages that needed no comparison: the bytes were
++  // compared, or uploaded, by an earlier request of the same draw.
++  std::atomic<uint64_t> request_skipped{0};
++  // Bytes those request comparisons read (what decides their cost).
++  std::atomic<uint64_t> request_bytes{0};
++  // Frame-start comparisons skipped for pages that change every frame
++  // (invalidated without comparing).
++  std::atomic<uint64_t> assumed_changed{0};
++  // Their time, estimated from every 16th request that reads hashed pages
++  // (timing all of them would cost about as much as the comparisons).
++  std::atomic<uint64_t> request_ns{0};
++  // Comparisons at frame starts, those that found new data (each one an
++  // invalidation that used to cost a write fault and a protection change),
++  // and the time the comparisons took.
++  std::atomic<uint64_t> checked{0};
++  std::atomic<uint64_t> changed{0};
++  std::atomic<uint64_t> check_ns{0};
++  // Hashed pages that were not compared because their GPU copy was already
++  // out of date at the frame start (they are uploaded, and copied, when
++  // next used), and hashed pages uploaded.
++  std::atomic<uint64_t> not_valid{0};
++  std::atomic<uint64_t> uploaded{0};
++  // Pages written on most frames that could not be hashed: the GPU writes
++  // them too, or no copy is left (write_watch_hash_max_mb).
++  std::atomic<uint64_t> hot_gpu_written{0};
++  std::atomic<uint64_t> hot_no_room{0};
++};
++extern SharedMemoryHashStats shared_memory_hash_stats;
++
  class SharedMemory {
   public:
    static constexpr uint32_t kBufferSizeLog2 = 29;
+@@ -34,6 +88,15 @@ class SharedMemory {
+   void SetSystemPageBlocksValidWithGpuDataWritten();
+   void InvalidateAllPages();
+ 
++  // Call at the beginning of every guest frame, before anything of it is
++  // requested: compares the pages that write_watch_hash keeps unprotected
++  // with their copies, and invalidates those that changed.
++  void BeginFrame();
++  // Call before the memory requests of one draw or one resolve: requests in
++  // the same batch compare each byte of a hashed page with its copy at most
++  // once (write_watch_hash).
++  void BeginRequestBatch() { ++hash_request_batch_; }
++
+   typedef void (*GlobalWatchCallback)(const std::unique_lock<std::recursive_mutex>& global_lock,
+                                       void* context, uint32_t address_first, uint32_t address_last,
+                                       bool invalidated_by_gpu);
+@@ -160,6 +223,9 @@ class SharedMemory {
+   // Ranges that need to be uploaded, generated by GetRangesToUpload (a
+   // persistently allocated vector).
+   std::vector<std::pair<uint32_t, uint32_t>> upload_ranges_;
++  // RequestRanges' sorted and merged copy of its arguments, kept between calls
++  // (it is called for most draws).
++  std::vector<std::pair<uint32_t, uint32_t>> request_merged_ranges_;
+ 
+   // Mutex between the guest memory subsystem and the command processor, to be
+   // locked when checking or updating validity of pages/ranges and when firing
+@@ -179,6 +245,75 @@ class SharedMemory {
+   static std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackThunk(
+       void* context_ptr, uint32_t physical_address_start, uint32_t length, bool exact_range);
+ 
++  // Write-watch hashing (write_watch_hash). A page the CPU writes on most
++  // frames costs a write fault, an unprotection and a protection a frame, and
++  // its fault invalidates the whole unwatch block around it, reloading
++  // textures that did not change. Such a page is left unprotected instead,
++  // with a copy of what was last uploaded: every request reading it compares
++  // the requested bytes with the copy (what protection guaranteed: data as of
++  // the request), and each frame start compares it whole, for textures that
++  // are bound without a request. All under the global critical region unless
++  // noted.
++  struct HashPageState {
++    // Frame of the last write fault, 0 if none.
++    uint32_t last_fault_frame = 0;
++    // Frames with a fault no more than kHashFaultGapFrames apart.
++    uint16_t fault_streak = 0;
++    // Frame starts at which the hashed page was found unchanged in a row.
++    uint16_t unchanged_frames = 0;
++    // Slot of its copy in hash_copies_, if hashed.
++    uint32_t copy_slot = UINT32_MAX;
++    // Frame starts at which it was found changed in a row (saturating).
++    uint8_t changed_streak = 0;
++    // Bytes of the page (from the page start) known to match the copy during
++    // request batch verified_batch: compared, or uploaded and copied, by a
++    // request of the same draw (see BeginRequestBatch).
++    uint32_t verified_batch = 0;
++    uint32_t verified_start = 0;
++    uint32_t verified_end = 0;
++  };
++  // A page found changed at this many frame starts in a row is invalidated at
++  // the next ones without being compared, except every kHashAlwaysChangedRecheck
++  // frames, when it is compared to see whether it still changes.
++  static constexpr uint8_t kHashAlwaysChangedStreak = 4;
++  static constexpr uint32_t kHashAlwaysChangedRecheck = 16;
++  static constexpr uint16_t kHashPromoteStreak = 3;
++  static constexpr uint32_t kHashFaultGapFrames = 2;
++  static constexpr uint16_t kHashDemoteUnchangedFrames = 600;
++  static constexpr uint32_t kHashMaxCandidates = 64;
++  bool IsPageHashed(uint32_t page) const {
++    return hash_enabled_ && (hash_pages_[page >> 6] >> (page & 63)) & 1;
++  }
++  bool IsAnyPageHashed(uint32_t page_first, uint32_t page_last) const;
++  // From the fault path: may make the page a candidate for hashing.
++  void HashNoteWriteFault(uint32_t page);
++  // Stops hashing pages in the range (written by the GPU), invalidating them
++  // so they are uploaded and watched again, and never hashes them again.
++  void HashDemoteGpuWrittenRange(uint32_t page_first, uint32_t page_last);
++  // Invalidates hashed pages whose requested bytes differ from the copy.
++  void HashCheckRequestedRange(uint32_t start, uint32_t length);
++  void HashDemotePage(uint32_t page);
++  // Invalidates one page as a CPU write would.
++  void InvalidatePage(uint32_t page);
++  bool hash_enabled_ = false;
++  uint32_t hash_frame_ = 1;
++  std::vector<uint64_t> hash_pages_;
++  std::vector<uint64_t> hash_never_;
++  std::vector<HashPageState> hash_page_states_;
++  std::vector<uint32_t> hash_page_list_;
++  std::vector<uint8_t> hash_copies_;
++  std::vector<uint32_t> hash_free_copy_slots_;
++  uint32_t hash_candidates_[kHashMaxCandidates];
++  uint32_t hash_candidate_count_ = 0;
++  uint32_t hash_promotions_logged_ = 0;
++  uint32_t hash_request_sample_ = 0;
++  // Starts at 1 so that a page state's verified_batch of 0 never matches.
++  uint32_t hash_request_batch_ = 1;
++  // Scratch for BeginFrame (the CP thread only).
++  std::vector<uint32_t> hash_check_pages_;
++  std::vector<uint8_t> hash_check_changed_;
++  uint64_t hash_report_frames_ = 0;
++
+   struct GlobalWatch {
+     GlobalWatchCallback callback;
+     void* callback_context;
 diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
 index 696ff48..cdff07e 100644
 --- a/include/rex/graphics/vulkan/command_processor.h
@@ -436,7 +595,7 @@ index 696ff48..cdff07e 100644
    // Tracks whether any draw in the current frame used an async placeholder
    // graphics pipeline and may have produced incomplete output.
 diff --git a/include/rex/graphics/vulkan/deferred_command_buffer.h b/include/rex/graphics/vulkan/deferred_command_buffer.h
-index 9d2a848..fe9ac62 100644
+index 9d2a848..36d4952 100644
 --- a/include/rex/graphics/vulkan/deferred_command_buffer.h
 +++ b/include/rex/graphics/vulkan/deferred_command_buffer.h
 @@ -273,6 +273,15 @@ class DeferredCommandBuffer {
@@ -476,6 +635,19 @@ index 9d2a848..fe9ac62 100644
    struct ArgsVkResetQueryPool {
      VkQueryPool query_pool;
      uint32_t first_query;
+@@ -582,7 +598,12 @@ class DeferredCommandBuffer {
+   const VulkanCommandProcessor& command_processor_;
+ 
+   // uintmax_t to ensure uint64_t and pointer alignment of all structures.
++  // Only the first command_stream_size_ elements are recorded commands: the
++  // vector grows (doubling) but never shrinks, so recording a command does not
++  // resize it, which would zero the new elements on every command (that
++  // memset was ~4% of the GPU thread on the PS5).
+   std::vector<uintmax_t> command_stream_;
++  size_t command_stream_size_ = 0;
+ };
+ 
+ }  // namespace rex::graphics::vulkan
 diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
 index 34f7033..246fb02 100644
 --- a/include/rex/graphics/vulkan/render_target_cache.h
@@ -1000,10 +1172,10 @@ index 352af67..d419d4c 100644
    void* arg_ = nullptr;
 diff --git a/include/rex/thread/thread_dump_ps5.h b/include/rex/thread/thread_dump_ps5.h
 new file mode 100644
-index 0000000..517d9c2
+index 0000000..da8490a
 --- /dev/null
 +++ b/include/rex/thread/thread_dump_ps5.h
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,34 @@
 +/**
 + * ReXGlue runtime - PlayStation 5 stall diagnostics.
 + *
@@ -1026,9 +1198,14 @@ index 0000000..517d9c2
 +void StartThreadDumpWatchdog(int seconds);
 +
 +// Sampling profile, for "why is it slow": samples every registered thread
-+// about 30 times a second for ten seconds into <data folder>/diagnostics/profile, one
-+// file per thread. Returns at once; a request during a run is ignored.
-+// Call StartProfilerService() once at startup for requests to be served.
++// about 30 times a second for ten seconds. When the run ends it writes, under
++// <data folder>/diagnostics/profile: samples.bin (a header with the build id,
++// then one record per sample: thread id, time, rip/rsp/rbp, the top 2 KB of
++// the stack), run.txt (a summary) and last `done`. `started` is written, and
++// everything an earlier run left is removed, when a run begins. Read with
++// ps5/tools/read_profile.py in the game repository. Returns at once; a
++// request during a run is ignored. Call StartProfilerService() once at
++// startup for requests to be served.
 +void StartProfilerService();
 +void RequestProfile();
 +
@@ -2291,30 +2468,46 @@ index b4b885a..19ace70 100644
  #include <unistd.h>
 diff --git a/src/core/thread_dump_ps5.cpp b/src/core/thread_dump_ps5.cpp
 new file mode 100644
-index 0000000..9619aed
+index 0000000..09110e3
 --- /dev/null
 +++ b/src/core/thread_dump_ps5.cpp
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,613 @@
 +/**
 + * ReXGlue runtime - PlayStation 5 stall diagnostics (see the header).
 + *
-+ * A watchdog thread signals each registered thread in turn. The handler,
-+ * running on that thread, writes a small header (thread id and the
-+ * interrupted rip/rsp/rbp) and then the stack itself, from the interrupted
++ * Thread dumps: a watchdog thread signals each registered thread in turn.
++ * The handler, running on that thread, writes a small header (thread id and
++ * the interrupted rip/rsp/rbp) and then the stack itself, from the interrupted
 + * stack pointer upwards, with write(): a write from an unmapped address fails
 + * with EFAULT instead of faulting, which is how the end of the stack is found
-+ * without knowing its bounds. Only async-signal-safe calls are made there.
++ * without knowing its bounds. This is for a hung title, where the cost does
++ * not matter.
++ *
++ * Sampling profile: the same signal, but the handler makes no system call
++ * that can block and touches no file. It copies the interrupted registers and
++ * the top of the stack into a record the sampler set aside for that one
++ * request. The stack is read only inside the bounds the thread registered (or
++ * the rest of the page holding rsp), so the copy cannot fault. The sampler
++ * waits a few milliseconds for each thread. A thread that misses three
++ * requests in a row is left out for the rest of the run, so a blocked thread
++ * cannot stretch every round. A late answer can only complete the request it was
++ * sent for: each request carries a generation number. The files are written
++ * once sampling has stopped.
 + */
 +
 +#include <rex/thread/thread_dump_ps5.h>
 +
++#include <rex/logging.h>
 +#include <rex/platform/ps5_paths.h>
 +
 +#include <atomic>
++#include <cerrno>
 +#include <chrono>
 +#include <cstddef>
 +#include <cstdint>
 +#include <cstdio>
++#include <cstring>
++#include <ctime>
 +#include <thread>
 +
 +#include <fcntl.h>
@@ -2322,6 +2515,7 @@ index 0000000..9619aed
 +#include <pthread_np.h>
 +#include <semaphore.h>
 +#include <signal.h>
++#include <sys/mman.h>
 +#include <sys/stat.h>
 +#include <ucontext.h>
 +#include <unistd.h>
@@ -2333,6 +2527,11 @@ index 0000000..9619aed
 +extern "C" __attribute__((weak)) const char* rex_ps5_data_directory(void) {
 +  return "/data/rexglue";
 +}
++
++// "TTBUILD1" followed by 32 hex digits, defined by an object that
++// ps5/tools/link-package.sh generates for each link, which also keeps a copy
++// of the linked ELF under that id. Absent (null) in other links.
++extern "C" __attribute__((weak, visibility("hidden"))) const char rex_ps5_build_id[];
 +
 +namespace rex::thread::ps5 {
 +
@@ -2351,15 +2550,45 @@ index 0000000..9619aed
 +  uint64_t rbp;
 +};
 +
-+// A profile sample: the same, with the number of stack bytes that follow.
-+struct SampleHeader {
-+  uint64_t magic;  // "TTPROF01"
++// One profile sample, as stored in samples.bin (fixed size).
++constexpr size_t kSampleStackBytes = 2048;
++struct SampleRecord {
++  uint64_t magic;  // "TTPROF02", stored last by the handler
 +  uint64_t thread_id;
++  uint64_t time_ns;  // CLOCK_MONOTONIC when the handler ran
 +  uint64_t rip;
 +  uint64_t rsp;
-+  uint64_t stack_bytes;
++  uint64_t rbp;
++  uint32_t round;
++  uint32_t stack_bytes;
++  uint8_t stack[kSampleStackBytes];
 +};
-+constexpr size_t kSampleStackBytes = 2048;
++static_assert(sizeof(SampleRecord) == 56 + kSampleStackBytes, "samples.bin layout");
++constexpr uint64_t kSampleMagic = 0x3230464f52505454ull;  // "TTPROF02"
++
++// The start of samples.bin; the records follow.
++struct ProfileFileHeader {
++  uint64_t magic;  // "TTPRHDR2"
++  char build_id[32];
++  uint64_t start_ns;  // CLOCK_MONOTONIC, the clock of SampleRecord::time_ns
++  uint64_t end_ns;
++  uint64_t start_realtime_ns;  // CLOCK_REALTIME, to line samples up with the log
++  uint32_t rounds;
++  uint32_t record_count;
++  uint32_t record_size;
++  uint32_t threads_signalled;
++  uint32_t threads_unresponsive;
++  uint32_t flags;  // bit 0: stopped because the record pool was full
++};
++static_assert(sizeof(ProfileFileHeader) == 88, "samples.bin layout");
++constexpr uint64_t kProfileFileMagic = 0x3252444852505454ull;  // "TTPRHDR2"
++
++constexpr auto kProfileDuration = std::chrono::seconds(10);
++constexpr auto kRoundInterval = std::chrono::milliseconds(31);
++constexpr auto kAnswerTimeout = std::chrono::milliseconds(3);
++constexpr uint32_t kMissesBeforeSkip = 3;
++// Ten seconds at about 30 rounds a second for 40 threads, about 26 MB.
++constexpr size_t kMaxRecords = 12288;
 +
 +// <data folder>/diagnostics/<name>, created; `out` must hold 192 bytes.
 +void DiagnosticsDirectory(const char* name, char* out) {
@@ -2371,59 +2600,127 @@ index 0000000..9619aed
 +  std::snprintf(out, 192, "%s/%s", parent, name);
 +  mkdir(out, 0777);
 +}
-+std::atomic<bool> sampling{false};
++
 +std::atomic<bool> profile_requested{false};
 +std::atomic<bool> profiler_started{false};
 +
++// Registered threads, with the stack bounds and id each recorded for itself.
 +std::atomic<pthread_t> threads[kMaxThreads];
++std::atomic<uintptr_t> stack_low[kMaxThreads];
++std::atomic<uintptr_t> stack_high[kMaxThreads];
++std::atomic<uint64_t> thread_ids[kMaxThreads];
++
 +std::atomic<int> dump_fd{-1};
 +sem_t dump_done;
 +std::atomic<bool> handler_installed{false};
 +
++// The profile request in flight: generation << 2 | state.
++enum : uint64_t { kIdle = 0, kArmed = 1, kCopying = 2, kDone = 3 };
++std::atomic<uint64_t> request{0};
++std::atomic<pthread_t> request_thread{pthread_t(0)};
++std::atomic<SampleRecord*> request_record{nullptr};
++std::atomic<uintptr_t> request_stack_low{0};
++std::atomic<uintptr_t> request_stack_high{0};
++std::atomic<uint32_t> request_round{0};
++static_assert(std::atomic<uint64_t>::is_always_lock_free, "used in a signal handler");
++static_assert(std::atomic<uintptr_t>::is_always_lock_free, "used in a signal handler");
++
++uint64_t MonotonicNs() {
++  timespec now;
++  clock_gettime(CLOCK_MONOTONIC, &now);
++  return uint64_t(now.tv_sec) * 1000000000ull + uint64_t(now.tv_nsec);
++}
++
++// The build id as 32 characters, or "unknown" padded with spaces.
++void CopyBuildId(char out[32]) {
++  const char* id = rex_ps5_build_id;
++  if (id && std::memcmp(id, "TTBUILD1", 8) == 0) {
++    std::memcpy(out, id + 8, 32);
++  } else {
++    std::memset(out, ' ', 32);
++    std::memcpy(out, "unknown", 7);
++  }
++}
++
++// Answers the profile request if it is armed for this thread. Returns whether
++// the signal was a profile request.
++bool ProfileSample(const mcontext_t& mc) {
++  const uint64_t armed = request.load(std::memory_order_acquire);
++  if ((armed & 3) != kArmed) {
++    return false;
++  }
++  // These were stored before the request was armed. If the request changes
++  // after they are read, the exchange below fails.
++  pthread_t target = request_thread.load(std::memory_order_acquire);
++  SampleRecord* record = request_record.load(std::memory_order_acquire);
++  const uintptr_t low = request_stack_low.load(std::memory_order_acquire);
++  const uintptr_t high = request_stack_high.load(std::memory_order_acquire);
++  const uint32_t round = request_round.load(std::memory_order_acquire);
++  if (!record || !pthread_equal(target, pthread_self())) {
++    return false;
++  }
++  uint64_t expected = armed;
++  if (!request.compare_exchange_strong(expected, (armed & ~uint64_t(3)) | kCopying,
++                                       std::memory_order_acq_rel)) {
++    return false;
++  }
++  record->thread_id = uint64_t(pthread_getthreadid_np());
++  record->time_ns = MonotonicNs();
++  record->rip = uint64_t(mc.mc_rip);
++  record->rsp = uint64_t(mc.mc_rsp);
++  record->rbp = uint64_t(mc.mc_rbp);
++  record->round = round;
++  // Only memory known to be mapped: up to the registered top of the stack,
++  // or, on another stack (a fiber's), to the end of the 4 KiB page holding
++  // rsp.
++  const uintptr_t rsp = uintptr_t(mc.mc_rsp) & ~uintptr_t(7);
++  uintptr_t end = (rsp | uintptr_t(4095)) + 1;
++  if (low && high && rsp >= low && rsp < high) {
++    end = high;
++  }
++  size_t bytes = end > rsp ? size_t(end - rsp) : 0;
++  if (bytes > kSampleStackBytes) {
++    bytes = kSampleStackBytes;
++  }
++  __builtin_memcpy(record->stack, reinterpret_cast<const void*>(rsp), bytes);
++  record->stack_bytes = uint32_t(bytes);
++  __atomic_store_n(&record->magic, kSampleMagic, __ATOMIC_RELEASE);
++  expected = (armed & ~uint64_t(3)) | kCopying;
++  request.compare_exchange_strong(expected, (armed & ~uint64_t(3)) | kDone,
++                                  std::memory_order_acq_rel);
++  return true;
++}
++
 +void DumpHandler(int, siginfo_t*, void* context) {
++  const int saved_errno = errno;
++  const auto& mc = static_cast<ucontext_t*>(context)->uc_mcontext;
++  if (ProfileSample(mc)) {
++    errno = saved_errno;
++    return;
++  }
 +  const int fd = dump_fd.load(std::memory_order_acquire);
-+  if (fd >= 0 && sampling.load(std::memory_order_acquire)) {
-+    const auto& mc = static_cast<ucontext_t*>(context)->uc_mcontext;
-+    // "TTPROF01" as bytes in the file. The byte count is filled in afterwards.
-+    SampleHeader header{0x3130464f52505454ull, uint64_t(pthread_getthreadid_np()),
-+                        uint64_t(mc.mc_rip), uint64_t(mc.mc_rsp), 0};
-+    const off_t start = lseek(fd, 0, SEEK_END);
-+    (void)write(fd, &header, sizeof(header));
-+    uintptr_t address = uintptr_t(mc.mc_rsp) & ~uintptr_t(7);
-+    uint64_t written = 0;
-+    while (written < kSampleStackBytes) {
-+      size_t count = kChunk - (address & (kChunk - 1));
-+      if (count > kSampleStackBytes - written) {
-+        count = kSampleStackBytes - written;
-+      }
-+      if (write(fd, reinterpret_cast<const void*>(address), count) != ssize_t(count)) {
-+        // A short write would leave a partial chunk; drop back to what is whole.
-+        (void)ftruncate(fd, start + off_t(sizeof(header)) + off_t(written));
-+        break;
-+      }
-+      address += count;
-+      written += count;
++  if (fd < 0) {
++    // A profile request answered too late, or one meant for another thread.
++    errno = saved_errno;
++    return;
++  }
++  // "TTDUMP01" as bytes in the file.
++  Header header{0x3130504d55445454ull, uint64_t(pthread_getthreadid_np()), uint64_t(mc.mc_rip),
++                uint64_t(mc.mc_rsp), uint64_t(mc.mc_rbp)};
++  (void)write(fd, &header, sizeof(header));
++  uintptr_t address = uintptr_t(mc.mc_rsp) & ~uintptr_t(7);
++  size_t written = 0;
++  while (written < kMaxStackBytes) {
++    // Up to the next chunk boundary, so each write stays inside one page run.
++    size_t count = kChunk - (address & (kChunk - 1));
++    if (write(fd, reinterpret_cast<const void*>(address), count) != ssize_t(count)) {
++      break;
 +    }
-+    (void)pwrite(fd, &written, sizeof(written), start + off_t(offsetof(SampleHeader, stack_bytes)));
-+  } else if (fd >= 0) {
-+    const auto& mc = static_cast<ucontext_t*>(context)->uc_mcontext;
-+    // "TTDUMP01" as bytes in the file.
-+    Header header{0x3130504d55445454ull, uint64_t(pthread_getthreadid_np()), uint64_t(mc.mc_rip),
-+                  uint64_t(mc.mc_rsp), uint64_t(mc.mc_rbp)};
-+    (void)write(fd, &header, sizeof(header));
-+    uintptr_t address = uintptr_t(mc.mc_rsp) & ~uintptr_t(7);
-+    size_t written = 0;
-+    while (written < kMaxStackBytes) {
-+      // Up to the next chunk boundary, so each write stays inside one page run.
-+      size_t count = kChunk - (address & (kChunk - 1));
-+      if (write(fd, reinterpret_cast<const void*>(address), count) != ssize_t(count)) {
-+        break;
-+      }
-+      address += count;
-+      written += count;
-+    }
++    address += count;
++    written += count;
 +  }
 +  sem_post(&dump_done);
++  errno = saved_errno;
 +}
 +
 +void DumpAll(int round) {
@@ -2439,6 +2736,9 @@ index 0000000..9619aed
 +    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
 +    if (fd < 0) {
 +      continue;
++    }
++    // Answers that came after an earlier timeout must not end this wait.
++    while (sem_trywait(&dump_done) == 0) {
 +    }
 +    dump_fd.store(fd, std::memory_order_release);
 +    if (pthread_kill(thread, kDumpSignal) == 0) {
@@ -2464,57 +2764,246 @@ index 0000000..9619aed
 +  sigaction(kDumpSignal, &action, nullptr);
 +}
 +
-+void RunProfile() {
-+  constexpr int kSamples = 300;
-+  char kProfileDirectory[192];
-+  DiagnosticsDirectory("profile", kProfileDirectory);
-+  int fds[kMaxThreads];
-+  for (size_t i = 0; i < kMaxThreads; ++i) {
-+    fds[i] = -1;
++void WriteText(const char* path, const char* text) {
++  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
++  if (fd < 0) {
++    return;
 +  }
-+  sampling.store(true, std::memory_order_release);
-+  for (int sample = 0; sample < kSamples; ++sample) {
++  (void)write(fd, text, std::strlen(text));
++  close(fd);
++}
++
++bool WriteAll(int fd, const void* data, size_t size) {
++  const auto* bytes = static_cast<const uint8_t*>(data);
++  while (size) {
++    ssize_t written = write(fd, bytes, size);
++    if (written <= 0) {
++      return false;
++    }
++    bytes += written;
++    size -= size_t(written);
++  }
++  return true;
++}
++
++// Removes what an earlier run (of this or an older build) left, so a fetch
++// can never mix two runs.
++void ClearProfileDirectory(const char* directory) {
++  char path[256];
++  for (const char* name : {"done", "started", "samples.bin", "run.txt"}) {
++    std::snprintf(path, sizeof(path), "%s/%s", directory, name);
++    unlink(path);
++  }
++  for (size_t i = 0; i < kMaxThreads; ++i) {
++    std::snprintf(path, sizeof(path), "%s/slot%03zu.bin", directory, i);
++    unlink(path);
++  }
++}
++
++// Kept for the life of the process: a handler that is somehow still copying
++// when a run ends must never write into freed memory.
++SampleRecord* record_pool = nullptr;
++
++void RunProfile() {
++  char directory[192];
++  DiagnosticsDirectory("profile", directory);
++  ClearProfileDirectory(directory);
++
++  char build_id[33];
++  CopyBuildId(build_id);
++  build_id[32] = '\0';
++
++  char path[256];
++  char text[512];
++  timespec realtime;
++  clock_gettime(CLOCK_REALTIME, &realtime);
++  std::snprintf(path, sizeof(path), "%s/started", directory);
++  std::snprintf(text, sizeof(text), "build %s\nstarted_realtime %lld.%09ld\n", build_id,
++                (long long)realtime.tv_sec, (long)realtime.tv_nsec);
++  WriteText(path, text);
++
++  if (!record_pool) {
++    void* pool = mmap(nullptr, kMaxRecords * sizeof(SampleRecord), PROT_READ | PROT_WRITE,
++                      MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (pool == MAP_FAILED) {
++      REXLOG_ERROR("Profile: could not allocate {} MB for samples",
++                   kMaxRecords * sizeof(SampleRecord) >> 20);
++      return;
++    }
++    record_pool = static_cast<SampleRecord*>(pool);
++  }
++  // Fresh records: a record counts only once its handler has stored the magic.
++  std::memset(record_pool, 0, kMaxRecords * sizeof(SampleRecord));
++
++  REXLOG_INFO("Profile: started, build {}", build_id);
++
++  pthread_t unresponsive[kMaxThreads] = {};
++  uint64_t unresponsive_ids[kMaxThreads] = {};
++  size_t unresponsive_count = 0;
++  bool signalled[kMaxThreads] = {};
++  uint32_t misses[kMaxThreads] = {};
++  pthread_t missed_thread[kMaxThreads] = {};
++  uint32_t total_misses = 0;
++  size_t records_used = 0;
++  uint32_t rounds = 0;
++  uint32_t flags = 0;
++  uint64_t generation = request.load(std::memory_order_relaxed) >> 2;
++
++  const uint64_t start_ns = MonotonicNs();
++  const auto start = std::chrono::steady_clock::now();
++  while (std::chrono::steady_clock::now() - start < kProfileDuration) {
++    if (records_used + kMaxThreads > kMaxRecords) {
++      flags |= 1;
++      break;
++    }
++    const auto round_start = std::chrono::steady_clock::now();
 +    for (size_t i = 0; i < kMaxThreads; ++i) {
 +      pthread_t thread = threads[i].load(std::memory_order_acquire);
-+      if (!thread || pthread_equal(thread, pthread_self())) {
++      if (!thread || pthread_equal(thread, pthread_self()) ||
++          pthread_equal(thread, unresponsive[i])) {
 +        continue;
 +      }
-+      if (fds[i] < 0) {
-+        char path[256];
-+        std::snprintf(path, sizeof(path), "%s/slot%03zu.bin", kProfileDirectory, i);
-+        fds[i] = open(path, O_RDWR | O_CREAT | O_TRUNC, 0666);
-+        if (fds[i] < 0) {
-+          continue;
-+        }
-+      }
-+      dump_fd.store(fds[i], std::memory_order_release);
++      SampleRecord* record = &record_pool[records_used];
++      // Not armed now, so no handler can take the request while it is set up.
++      request_thread.store(thread, std::memory_order_release);
++      request_record.store(record, std::memory_order_release);
++      request_stack_low.store(stack_low[i].load(std::memory_order_acquire),
++                              std::memory_order_release);
++      request_stack_high.store(stack_high[i].load(std::memory_order_acquire),
++                               std::memory_order_release);
++      request_round.store(rounds, std::memory_order_release);
++      ++generation;
++      const uint64_t armed = (generation << 2) | kArmed;
++      request.store(armed, std::memory_order_release);
++      signalled[i] = true;
++
++      bool answered = false;
 +      if (pthread_kill(thread, kDumpSignal) == 0) {
-+        timespec deadline;
-+        clock_gettime(CLOCK_REALTIME, &deadline);
-+        deadline.tv_nsec += 100 * 1000 * 1000;
-+        if (deadline.tv_nsec >= 1000000000) {
-+          deadline.tv_nsec -= 1000000000;
-+          deadline.tv_sec += 1;
++        const auto deadline = std::chrono::steady_clock::now() + kAnswerTimeout;
++        for (;;) {
++          const uint64_t state = request.load(std::memory_order_acquire);
++          if (state == ((generation << 2) | kDone)) {
++            answered = true;
++            break;
++          }
++          if (std::chrono::steady_clock::now() >= deadline) {
++            break;
++          }
++          if ((state & 3) == kCopying) {
++            // Copying 2 KB: only a moment.
++            sched_yield();
++          } else {
++            timespec pause{0, 100 * 1000};
++            nanosleep(&pause, nullptr);
++          }
 +        }
-+        (void)sem_timedwait(&dump_done, &deadline);
 +      }
-+      dump_fd.store(-1, std::memory_order_release);
++      if (!answered) {
++        uint64_t expected = armed;
++        if (request.compare_exchange_strong(expected, generation << 2,
++                                            std::memory_order_acq_rel)) {
++          // Not answered in time. After a few in a row, leave the thread
++          // out from now on.
++          ++total_misses;
++          if (!pthread_equal(missed_thread[i], thread)) {
++            missed_thread[i] = thread;
++            misses[i] = 0;
++          }
++          if (++misses[i] >= kMissesBeforeSkip) {
++            unresponsive[i] = thread;
++            if (unresponsive_count < kMaxThreads) {
++              unresponsive_ids[unresponsive_count++] =
++                  thread_ids[i].load(std::memory_order_relaxed);
++            }
++          }
++        } else if ((expected & 3) == kCopying) {
++          // Answered but still copying: wait for it rather than give its
++          // record to another thread.
++          const auto copy_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
++          while (request.load(std::memory_order_acquire) != ((generation << 2) | kDone) &&
++                 std::chrono::steady_clock::now() < copy_deadline) {
++            sched_yield();
++          }
++          answered = request.load(std::memory_order_acquire) == ((generation << 2) | kDone);
++        } else {
++          answered = expected == ((generation << 2) | kDone);
++        }
++      }
++      if (answered) {
++        misses[i] = 0;
++      }
++      // A record whose handler was too slow is skipped, never reused.
++      ++records_used;
 +    }
-+    std::this_thread::sleep_for(std::chrono::milliseconds(31));
++    request.store(++generation << 2, std::memory_order_release);
++    ++rounds;
++    std::this_thread::sleep_until(round_start + kRoundInterval);
 +  }
-+  sampling.store(false, std::memory_order_release);
-+  for (int fd : fds) {
-+    if (fd >= 0) {
-+      close(fd);
++  request.store(++generation << 2, std::memory_order_release);
++  const uint64_t end_ns = MonotonicNs();
++
++  // Write the samples now that no handler is copying any more.
++  ProfileFileHeader header{};
++  header.magic = kProfileFileMagic;
++  std::memcpy(header.build_id, build_id, 32);
++  header.start_ns = start_ns;
++  header.end_ns = end_ns;
++  header.start_realtime_ns =
++      uint64_t(realtime.tv_sec) * 1000000000ull + uint64_t(realtime.tv_nsec);
++  header.rounds = rounds;
++  header.record_size = uint32_t(sizeof(SampleRecord));
++  for (bool s : signalled) {
++    header.threads_signalled += s ? 1 : 0;
++  }
++  header.threads_unresponsive = uint32_t(unresponsive_count);
++  header.flags = flags;
++  for (size_t i = 0; i < records_used; ++i) {
++    if (__atomic_load_n(&record_pool[i].magic, __ATOMIC_ACQUIRE) == kSampleMagic) {
++      ++header.record_count;
 +    }
 +  }
-+  // Marks a finished run for whoever fetches the files.
-+  char path[256];
-+  std::snprintf(path, sizeof(path), "%s/done", kProfileDirectory);
++
++  std::snprintf(path, sizeof(path), "%s/samples.bin", directory);
 +  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
++  bool ok = fd >= 0 && WriteAll(fd, &header, sizeof(header));
++  for (size_t i = 0; ok && i < records_used; ++i) {
++    if (__atomic_load_n(&record_pool[i].magic, __ATOMIC_ACQUIRE) == kSampleMagic) {
++      ok = WriteAll(fd, &record_pool[i], sizeof(SampleRecord));
++    }
++  }
 +  if (fd >= 0) {
 +    close(fd);
 +  }
++  if (!ok) {
++    REXLOG_ERROR("Profile: could not write {}", path);
++    return;
++  }
++
++  // The threads that never answered, by id, for the log and run.txt.
++  char unanswered[256] = "";
++  size_t length = 0;
++  for (size_t i = 0; i < unresponsive_count && length + 24 < sizeof(unanswered); ++i) {
++    length += size_t(std::snprintf(unanswered + length, sizeof(unanswered) - length, "%s%llu",
++                                   i ? " " : "", (unsigned long long)unresponsive_ids[i]));
++  }
++  std::snprintf(path, sizeof(path), "%s/run.txt", directory);
++  std::snprintf(text, sizeof(text),
++                "build %s\nseconds %.2f\nrounds %u\nsamples %u\nthreads %u\n"
++                "unresponsive %u: %s\nmissed_requests %u\npool_full %u\n",
++                build_id, double(end_ns - start_ns) * 1e-9, rounds, header.record_count,
++                header.threads_signalled, header.threads_unresponsive, unanswered, total_misses,
++                flags & 1);
++  WriteText(path, text);
++  // Last: a fetch that sees `done` has the whole run.
++  std::snprintf(path, sizeof(path), "%s/done", directory);
++  std::snprintf(text, sizeof(text), "build %s\nsamples %u\n", build_id, header.record_count);
++  WriteText(path, text);
++
++  REXLOG_INFO(
++      "Profile: done, build {}, {:.1f} s, {} rounds, {} samples of {} threads, "
++      "{} unresponsive ({}), {} requests missed",
++      build_id, double(end_ns - start_ns) * 1e-9, rounds, header.record_count,
++      header.threads_signalled, header.threads_unresponsive, unanswered, total_misses);
 +}
 +
 +}  // namespace
@@ -2529,6 +3018,7 @@ index 0000000..9619aed
 +      std::this_thread::sleep_for(std::chrono::milliseconds(100));
 +      if (profile_requested.exchange(false)) {
 +        RunProfile();
++        // A request made during the run is dropped.
 +        profile_requested.store(false);
 +      }
 +    }
@@ -2541,9 +3031,27 @@ index 0000000..9619aed
 +
 +void RegisterThreadForDump() {
 +  pthread_t self = pthread_self();
-+  for (auto& slot : threads) {
++  // The stack's bounds, so a profile sample never reads past its top.
++  uintptr_t low = 0;
++  uintptr_t high = 0;
++  pthread_attr_t attr;
++  if (pthread_attr_init(&attr) == 0) {
++    void* address = nullptr;
++    size_t size = 0;
++    if (pthread_attr_get_np(self, &attr) == 0 &&
++        pthread_attr_getstack(&attr, &address, &size) == 0 && address && size) {
++      low = uintptr_t(address);
++      high = low + size;
++    }
++    pthread_attr_destroy(&attr);
++  }
++  for (size_t i = 0; i < kMaxThreads; ++i) {
 +    pthread_t empty = pthread_t(0);
-+    if (slot.compare_exchange_strong(empty, self)) {
++    // Bounds of 0 (unknown) until set: the sample then reads only rsp's page.
++    if (threads[i].compare_exchange_strong(empty, self)) {
++      thread_ids[i].store(uint64_t(pthread_getthreadid_np()), std::memory_order_relaxed);
++      stack_low[i].store(low, std::memory_order_release);
++      stack_high[i].store(high, std::memory_order_release);
 +      return;
 +    }
 +  }
@@ -2551,9 +3059,12 @@ index 0000000..9619aed
 +
 +void UnregisterThreadForDump() {
 +  pthread_t self = pthread_self();
-+  for (auto& slot : threads) {
-+    pthread_t expected = self;
-+    if (slot.compare_exchange_strong(expected, pthread_t(0))) {
++  for (size_t i = 0; i < kMaxThreads; ++i) {
++    if (pthread_equal(threads[i].load(std::memory_order_acquire), self)) {
++      stack_low[i].store(0, std::memory_order_release);
++      stack_high[i].store(0, std::memory_order_release);
++      pthread_t expected = self;
++      threads[i].compare_exchange_strong(expected, pthread_t(0));
 +      return;
 +    }
 +  }
@@ -2863,7 +3374,7 @@ index 8f2fcb0..920069e 100644
    if (command_processor_) {
      command_processor_->Shutdown();
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index 76f5600..b9ea043 100644
+index 76f5600..9d643a5 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
 @@ -10,6 +10,7 @@
@@ -3051,6 +3562,31 @@ index 76f5600..b9ea043 100644
      PendingSharedMemoryRange pending_range;
      pending_range.start = texture_key.base_page << 12;
      pending_range.length =
+@@ -462,8 +611,11 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+ 
+   // Update the texture keys and the textures.
+   uint32_t bindings_changed = 0;
+-  std::vector<PendingTextureLoad> pending_texture_loads;
+-  std::vector<PendingSharedMemoryRange> pending_shared_memory_ranges;
++  std::vector<PendingTextureLoad>& pending_texture_loads = request_pending_texture_loads_;
++  std::vector<PendingSharedMemoryRange>& pending_shared_memory_ranges =
++      request_pending_shared_memory_ranges_;
++  pending_texture_loads.clear();
++  pending_shared_memory_ranges.clear();
+   auto queue_pending_texture_load = [&](Texture* texture) {
+     if (texture == nullptr) {
+       return;
+@@ -567,7 +719,9 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+                     uint32_t(pending_shared_memory_ranges.size()));
+ 
+   bool batched_shared_memory_request_succeeded = true;
+-  std::vector<std::pair<uint32_t, uint32_t>> pending_shared_memory_range_pairs;
++  std::vector<std::pair<uint32_t, uint32_t>>& pending_shared_memory_range_pairs =
++      request_pending_shared_memory_range_pairs_;
++  pending_shared_memory_range_pairs.clear();
+   if (!pending_shared_memory_ranges.empty()) {
+     pending_shared_memory_range_pairs.reserve(pending_shared_memory_ranges.size());
+     for (const PendingSharedMemoryRange& pending_range : pending_shared_memory_ranges) {
 diff --git a/src/graphics/shaders/vulkan_spirv/host_depth_store_4xmsaa_host1x_cs.h b/src/graphics/shaders/vulkan_spirv/host_depth_store_4xmsaa_host1x_cs.h
 new file mode 100644
 index 0000000..7d91f9f
@@ -3352,23 +3888,112 @@ index 0000000..7d91f9f
 +    0x000200F9, 0x00004C7A, 0x000200F8, 0x00004C7A, 0x000100FD, 0x00010038,
 +};
 diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
-index ec0df7c..49ebfc9 100644
+index ec0df7c..31657ac 100644
 --- a/src/graphics/shared_memory.cpp
 +++ b/src/graphics/shared_memory.cpp
-@@ -22,6 +22,9 @@
+@@ -10,18 +10,41 @@
+  */
  
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
+ #include <utility>
+ 
+ #include <rex/assert.h>
+ #include <rex/bit.h>
++#include <rex/cvar.h>
+ #include <rex/dbg.h>
++#include <rex/logging.h>
+ #include <rex/graphics/shared_memory.h>
+ #include <rex/math.h>
+ #include <rex/memory.h>
+ 
++REXCVAR_DEFINE_BOOL(write_watch_hash, true, "GPU",
++                    "Stop write-protecting guest memory pages the CPU writes on most frames; "
++                    "compare them with a copy of their last upload instead, at each request "
++                    "for their data (buffers, texture loads) and at each frame start (textures "
++                    "already loaded). Saves a write fault and protection changes per page and "
++                    "frame, and the reloads of unchanged textures sharing their unwatch block. "
++                    "A loaded texture's change made after the frame start shows a frame later")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_INT32(write_watch_hash_max_mb, 16, "GPU",
++                     "write_watch_hash: at most this much memory is compared at a frame start")
++    .range(1, 64)
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(write_watch_hash_report, false, "GPU",
++                    "write_watch_hash: log its counters every 300 frames (for hosts without "
++                    "frame statistics of their own)");
++
  namespace rex::graphics {
  
 +std::atomic<uint32_t> shared_memory_unwatch_block_log2{6};
 +std::atomic<bool> shared_memory_watch_whole_block{false};
++SharedMemoryHashStats shared_memory_hash_stats;
 +
  SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
    page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));
  }
-@@ -309,9 +312,22 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
+@@ -37,6 +60,23 @@ void SharedMemory::InitializeCommon() {
+ 
+   memory_invalidation_callback_handle_ =
+       memory_.RegisterPhysicalMemoryInvalidationCallback(MemoryInvalidationCallbackThunk, this);
++
++  hash_enabled_ = REXCVAR_GET(write_watch_hash);
++  if (hash_enabled_) {
++    uint32_t page_count = kBufferSize >> page_size_log2_;
++    hash_pages_.assign(num_system_page_flags_, 0);
++    hash_never_.assign(num_system_page_flags_, 0);
++    hash_page_states_.assign(page_count, HashPageState());
++    uint32_t copy_count = std::max(
++        (uint32_t(REXCVAR_GET(write_watch_hash_max_mb)) << 20) >> page_size_log2_, uint32_t(1));
++    hash_copies_.assign(size_t(copy_count) << page_size_log2_, 0);
++    hash_free_copy_slots_.clear();
++    for (uint32_t i = copy_count; i-- > 0;) {
++      hash_free_copy_slots_.push_back(i);
++    }
++    REXGPU_INFO("Write watch: hashing pages the CPU writes on most frames, up to {} pages of {} KB",
++                copy_count, (uint32_t(1) << page_size_log2_) >> 10);
++  }
+ }
+ 
+ void SharedMemory::InitializeSparseHostGpuMemory(uint32_t granularity_log2) {
+@@ -102,7 +142,16 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
+ 
+   // Pages that are valid only because the CPU uploaded them lose their valid
+   // bit here, so the next frame re-reads them from guest memory.
+-  system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
++  if (!hash_enabled_) {
++    system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
++    return;
++  }
++  // Except hashed pages (write_watch_hash): the comparison at the next frame
++  // start decides whether they are re-read, which is the point of hashing.
++  for (size_t i = 0; i < system_page_flags_valid_.size(); ++i) {
++    system_page_flags_valid_[i] = system_page_flags_valid_and_gpu_written_[i] |
++                                  (system_page_flags_valid_[i] & hash_pages_[i]);
++  }
+ }
+ 
+ void SharedMemory::ClearCache() {
+@@ -263,6 +312,11 @@ void SharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length) {
+   uint32_t page_first = start >> page_size_log2_;
+   uint32_t page_last = end >> page_size_log2_;
+ 
++  // GPU-written data is not in guest memory to compare with: watch it.
++  if (hash_enabled_) {
++    HashDemoteGpuWrittenRange(page_first, page_last);
++  }
++
+   // Trigger modification callbacks so, for instance, resolved data is loaded to
+   // the texture.
+   FireWatches(page_first, page_last, true);
+@@ -309,9 +363,358 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
    }
  
    if (memory_invalidation_callback_handle_) {
+-    memory().EnablePhysicalMemoryAccessCallbacks(
+-        valid_page_first << page_size_log2_,
+-        (valid_page_last - valid_page_first + 1) << page_size_log2_, true, false);
 +    uint32_t watch_page_first = valid_page_first;
 +    uint32_t watch_page_last = valid_page_last;
 +    if (shared_memory_watch_whole_block.load(std::memory_order_relaxed)) {
@@ -3382,24 +4007,424 @@ index ec0df7c..49ebfc9 100644
 +      watch_page_last = std::min(watch_page_last | block_mask,
 +                                 uint32_t((kBufferSize - 1) >> page_size_log2_));
 +    }
-     memory().EnablePhysicalMemoryAccessCallbacks(
--        valid_page_first << page_size_log2_,
--        (valid_page_last - valid_page_first + 1) << page_size_log2_, true, false);
-+        watch_page_first << page_size_log2_,
-+        (watch_page_last - watch_page_first + 1) << page_size_log2_, true, false);
++    if (!hash_enabled_) {
++      memory().EnablePhysicalMemoryAccessCallbacks(
++          watch_page_first << page_size_log2_,
++          (watch_page_last - watch_page_first + 1) << page_size_log2_, true, false);
++    } else {
++      // Hashed pages stay writable: protect the runs between them.
++      auto global_lock = global_critical_region_.Acquire();
++      uint32_t run_first = UINT32_MAX;
++      for (uint32_t page = watch_page_first;; ++page) {
++        bool end = page > watch_page_last;
++        if (!end && !IsPageHashed(page)) {
++          if (run_first == UINT32_MAX) {
++            run_first = page;
++          }
++          continue;
++        }
++        if (run_first != UINT32_MAX) {
++          memory().EnablePhysicalMemoryAccessCallbacks(
++              run_first << page_size_log2_, (page - run_first) << page_size_log2_, true, false);
++          run_first = UINT32_MAX;
++        }
++        if (end) {
++          break;
++        }
++      }
++    }
++  }
++}
++
++bool SharedMemory::IsAnyPageHashed(uint32_t page_first, uint32_t page_last) const {
++  if (!hash_enabled_) {
++    return false;
++  }
++  for (uint32_t i = page_first >> 6; i <= page_last >> 6; ++i) {
++    uint64_t bits = hash_pages_[i];
++    if (i == page_first >> 6) {
++      bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
++    }
++    if (i == page_last >> 6 && (page_last & 63) != 63) {
++      bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
++    }
++    if (bits) {
++      return true;
++    }
++  }
++  return false;
++}
++
++void SharedMemory::InvalidatePage(uint32_t page) {
++  uint64_t bit = uint64_t(1) << (page & 63);
++  system_page_flags_valid_[page >> 6] &= ~bit;
++  system_page_flags_valid_and_gpu_written_[page >> 6] &= ~bit;
++  FireWatches(page, page, false);
++}
++
++void SharedMemory::HashNoteWriteFault(uint32_t page) {
++  uint64_t bit = uint64_t(1) << (page & 63);
++  if (hash_pages_[page >> 6] & bit) {
++    return;
++  }
++  HashPageState& state = hash_page_states_[page];
++  if (state.last_fault_frame == hash_frame_) {
++    return;
++  }
++  if (state.last_fault_frame && hash_frame_ - state.last_fault_frame <= kHashFaultGapFrames) {
++    state.fault_streak = uint16_t(std::min(state.fault_streak + 1, 0xFFFF));
++  } else {
++    state.fault_streak = 1;
++  }
++  state.last_fault_frame = hash_frame_;
++  // Once, when the streak gets long enough; dropped if the list is full (the
++  // page faults again and gets another chance after another streak).
++  if (state.fault_streak == kHashPromoteStreak) {
++    if (hash_never_[page >> 6] & bit) {
++      shared_memory_hash_stats.hot_gpu_written.fetch_add(1, std::memory_order_relaxed);
++    } else if (hash_candidate_count_ < kHashMaxCandidates) {
++      hash_candidates_[hash_candidate_count_++] = page;
++    }
++  }
++}
++
++void SharedMemory::HashDemotePage(uint32_t page) {
++  hash_pages_[page >> 6] &= ~(uint64_t(1) << (page & 63));
++  HashPageState& state = hash_page_states_[page];
++  hash_free_copy_slots_.push_back(state.copy_slot);
++  state.copy_slot = UINT32_MAX;
++  state.fault_streak = 0;
++  state.unchanged_frames = 0;
++  auto it = std::find(hash_page_list_.begin(), hash_page_list_.end(), page);
++  if (it != hash_page_list_.end()) {
++    *it = hash_page_list_.back();
++    hash_page_list_.pop_back();
++  }
++  shared_memory_hash_stats.hashed_pages.store(uint32_t(hash_page_list_.size()),
++                                              std::memory_order_relaxed);
++}
++
++void SharedMemory::HashDemoteGpuWrittenRange(uint32_t page_first, uint32_t page_last) {
++  auto global_lock = global_critical_region_.Acquire();
++  rex::bit::SetRange(hash_never_.data(), page_first, page_last - page_first + 1);
++  if (!IsAnyPageHashed(page_first, page_last)) {
++    return;
++  }
++  for (uint32_t page = page_first; page <= page_last; ++page) {
++    if (!IsPageHashed(page)) {
++      continue;
++    }
++    HashDemotePage(page);
++    // The caller marks it valid and GPU-written and watches it; whatever the
++    // CPU wrote meanwhile was in a page the GPU now overwrites.
++    shared_memory_hash_stats.demoted_gpu_written.fetch_add(1, std::memory_order_relaxed);
++  }
++}
++
++void SharedMemory::HashCheckRequestedRange(uint32_t start, uint32_t length) {
++  // GPU thread only, without the global lock in the common case: the hashed
++  // bits, the copies and the page states only change on this thread. Valid
++  // bits may be cleared at any time by a guest write fault; a page read as
++  // valid that has just been invalidated is compared needlessly, and the
++  // upload that follows this check takes the lock and sees it out of date.
++  uint32_t page_first = start >> page_size_log2_;
++  uint32_t page_last = (start + length - 1) >> page_size_log2_;
++  if (!IsAnyPageHashed(page_first, page_last)) {
++    return;
++  }
++  const bool timed = (hash_request_sample_++ & 15) == 0;
++  std::chrono::steady_clock::time_point time_start;
++  if (timed) {
++    time_start = std::chrono::steady_clock::now();
++  }
++  const uint32_t page_size = uint32_t(1) << page_size_log2_;
++  for (uint32_t page = page_first; page <= page_last; ++page) {
++    uint64_t bit = uint64_t(1) << (page & 63);
++    // An out-of-date page is uploaded (and copied) by this request anyway.
++    if (!IsPageHashed(page) ||
++        !(__atomic_load_n(&system_page_flags_valid_[page >> 6], __ATOMIC_ACQUIRE) & bit)) {
++      continue;
++    }
++    HashPageState& state = hash_page_states_[page];
++    uint32_t page_start = page << page_size_log2_;
++    uint32_t compare_start = std::max(start, page_start) - page_start;
++    uint32_t compare_end = std::min(start + length - page_start, page_size);
++    if (state.verified_batch == hash_request_batch_ && compare_start >= state.verified_start &&
++        compare_end <= state.verified_end) {
++      shared_memory_hash_stats.request_skipped.fetch_add(1, std::memory_order_relaxed);
++      continue;
++    }
++    const uint8_t* copy = hash_copies_.data() + (size_t(state.copy_slot) << page_size_log2_);
++    shared_memory_hash_stats.request_checks.fetch_add(1, std::memory_order_relaxed);
++    shared_memory_hash_stats.request_bytes.fetch_add(compare_end - compare_start,
++                                                     std::memory_order_relaxed);
++    if (std::memcmp(memory().TranslatePhysical(page_start) + compare_start, copy + compare_start,
++                    compare_end - compare_start) != 0) {
++      shared_memory_hash_stats.request_changed.fetch_add(1, std::memory_order_relaxed);
++      state.unchanged_frames = 0;
++      // The upload this request makes now copies it whole (and marks it
++      // verified for this batch).
++      state.verified_batch = 0;
++      auto global_lock = global_critical_region_.Acquire();
++      InvalidatePage(page);
++      continue;
++    }
++    // Remember what this batch has compared: extend the range if the two
++    // touch, else keep the larger one.
++    if (state.verified_batch == hash_request_batch_ && compare_start <= state.verified_end &&
++        compare_end >= state.verified_start) {
++      state.verified_start = std::min(state.verified_start, compare_start);
++      state.verified_end = std::max(state.verified_end, compare_end);
++    } else if (state.verified_batch != hash_request_batch_ ||
++               compare_end - compare_start > state.verified_end - state.verified_start) {
++      state.verified_batch = hash_request_batch_;
++      state.verified_start = compare_start;
++      state.verified_end = compare_end;
++    }
++  }
++  if (timed) {
++    shared_memory_hash_stats.request_ns.fetch_add(
++        16 * uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                          std::chrono::steady_clock::now() - time_start)
++                          .count()),
++        std::memory_order_relaxed);
++  }
++}
++
++void SharedMemory::BeginFrame() {
++  if (!hash_enabled_) {
++    return;
++  }
++  auto time_start = std::chrono::steady_clock::now();
++  const uint32_t page_size = uint32_t(1) << page_size_log2_;
++
++  // Promote the candidates, and list what to compare: hashed pages whose GPU
++  // copy is valid (the others will be uploaded, and copied, when next used).
++  hash_check_pages_.clear();
++  ++hash_request_batch_;
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    ++hash_frame_;
++    for (uint32_t i = 0; i < hash_candidate_count_; ++i) {
++      uint32_t page = hash_candidates_[i];
++      uint64_t bit = uint64_t(1) << (page & 63);
++      if ((hash_pages_[page >> 6] | hash_never_[page >> 6]) & bit ||
++          system_page_flags_valid_and_gpu_written_[page >> 6] & bit) {
++        continue;
++      }
++      if (hash_free_copy_slots_.empty()) {
++        shared_memory_hash_stats.hot_no_room.fetch_add(1, std::memory_order_relaxed);
++        continue;
++      }
++      hash_pages_[page >> 6] |= bit;
++      HashPageState& state = hash_page_states_[page];
++      state.copy_slot = hash_free_copy_slots_.back();
++      hash_free_copy_slots_.pop_back();
++      state.unchanged_frames = 0;
++      hash_page_list_.push_back(page);
++      // The copy is taken when it is next uploaded.
++      InvalidatePage(page);
++      shared_memory_hash_stats.promoted.fetch_add(1, std::memory_order_relaxed);
++      if (hash_promotions_logged_ < 32) {
++        ++hash_promotions_logged_;
++        REXGPU_INFO("Write watch: hashing page {:08X} instead of watching it",
++                    page << page_size_log2_);
++      }
++    }
++    hash_candidate_count_ = 0;
++    shared_memory_hash_stats.hashed_pages.store(uint32_t(hash_page_list_.size()),
++                                                std::memory_order_relaxed);
++    // A hashed page not uploaded for long (its texture is not used any more)
++    // gives its copy back; it is watched again when next uploaded.
++    for (size_t i = 0; i < hash_page_list_.size();) {
++      uint32_t page = hash_page_list_[i];
++      if (system_page_flags_valid_[page >> 6] & (uint64_t(1) << (page & 63))) {
++        HashPageState& state = hash_page_states_[page];
++        if (state.changed_streak >= kHashAlwaysChangedStreak &&
++            hash_frame_ % kHashAlwaysChangedRecheck != 0) {
++          // Changed at every recent frame start: comparing would only find it
++          // changed again. Invalidating without comparing is always safe (at
++          // worst an upload of unchanged data).
++          state.unchanged_frames = 0;
++          InvalidatePage(page);
++          shared_memory_hash_stats.assumed_changed.fetch_add(1, std::memory_order_relaxed);
++        } else {
++          hash_check_pages_.push_back(page);
++        }
++      } else {
++        shared_memory_hash_stats.not_valid.fetch_add(1, std::memory_order_relaxed);
++        if (++hash_page_states_[page].unchanged_frames >= kHashDemoteUnchangedFrames) {
++          HashDemotePage(page);  // Swaps another page into position i.
++          shared_memory_hash_stats.demoted_unchanged.fetch_add(1, std::memory_order_relaxed);
++          continue;
++        }
++      }
++      ++i;
++    }
++  }
++
++  // Compare without the lock: guest threads keep writing, and whatever they
++  // write after this is found at the next frame start.
++  hash_check_changed_.assign(hash_check_pages_.size(), 0);
++  uint64_t changed_count = 0;
++  for (size_t i = 0; i < hash_check_pages_.size(); ++i) {
++    uint32_t page = hash_check_pages_[i];
++    const uint8_t* guest = memory().TranslatePhysical(page << page_size_log2_);
++    const uint8_t* copy =
++        hash_copies_.data() + (size_t(hash_page_states_[page].copy_slot) << page_size_log2_);
++    if (std::memcmp(guest, copy, page_size) != 0) {
++      hash_check_changed_[i] = 1;
++      ++changed_count;
++    }
++  }
++
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    for (size_t i = 0; i < hash_check_pages_.size(); ++i) {
++      uint32_t page = hash_check_pages_[i];
++      if (!IsPageHashed(page)) {
++        continue;
++      }
++      HashPageState& state = hash_page_states_[page];
++      if (hash_check_changed_[i]) {
++        state.unchanged_frames = 0;
++        state.changed_streak = uint8_t(std::min(state.changed_streak + 1, 0xFF));
++        InvalidatePage(page);
++        continue;
++      }
++      state.changed_streak = 0;
++      if (++state.unchanged_frames >= kHashDemoteUnchangedFrames) {
++        // Not written for long: watching costs nothing until the next write.
++        // Protect first, then compare again: a write after the protection
++        // faults, one before it is found here.
++        const uint8_t* copy =
++            hash_copies_.data() + (size_t(state.copy_slot) << page_size_log2_);
++        memory().EnablePhysicalMemoryAccessCallbacks(page << page_size_log2_, page_size, true,
++                                                     false);
++        bool changed_since = std::memcmp(memory().TranslatePhysical(page << page_size_log2_),
++                                         copy, page_size) != 0;
++        HashDemotePage(page);
++        state.fault_streak = 0;
++        if (changed_since) {
++          InvalidatePage(page);
++        }
++        shared_memory_hash_stats.demoted_unchanged.fetch_add(1, std::memory_order_relaxed);
++      }
++    }
++  }
++
++  uint64_t elapsed_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                     std::chrono::steady_clock::now() - time_start)
++                                     .count());
++  shared_memory_hash_stats.checked.fetch_add(hash_check_pages_.size(), std::memory_order_relaxed);
++  shared_memory_hash_stats.changed.fetch_add(changed_count, std::memory_order_relaxed);
++  shared_memory_hash_stats.check_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
++
++  if (REXCVAR_GET(write_watch_hash_report) && ++hash_report_frames_ >= 300) {
++    SharedMemoryHashStats& stats = shared_memory_hash_stats;
++    double frames = double(hash_report_frames_);
++    hash_report_frames_ = 0;
++    REXGPU_INFO(
++        "Write watch hashing: {} pages hashed; per frame {:.1f} compared, {:.2f} changed, "
++        "{:.1f} out of date, {:.1f} uploaded, {:.3f} ms; requests {:.1f} compared, {:.2f} "
++        "changed, {:.1f} skipped, {:.0f} KB, ~{:.3f} ms; {:.1f} assumed changed; {} promoted, {} watched again (unchanged), {} watched again (GPU-written); "
++        "hot pages not hashed: {} GPU-written, {} no room",
++        stats.hashed_pages.load(std::memory_order_relaxed),
++        double(stats.checked.exchange(0, std::memory_order_relaxed)) / frames,
++        double(stats.changed.exchange(0, std::memory_order_relaxed)) / frames,
++        double(stats.not_valid.exchange(0, std::memory_order_relaxed)) / frames,
++        double(stats.uploaded.exchange(0, std::memory_order_relaxed)) / frames,
++        double(stats.check_ns.exchange(0, std::memory_order_relaxed)) / 1e6 / frames,
++        double(stats.request_checks.exchange(0, std::memory_order_relaxed)) / frames,
++        double(stats.request_changed.exchange(0, std::memory_order_relaxed)) / frames,
++        double(stats.request_skipped.exchange(0, std::memory_order_relaxed)) / frames,
++        double(stats.request_bytes.exchange(0, std::memory_order_relaxed)) / 1024.0 / frames,
++        double(stats.request_ns.exchange(0, std::memory_order_relaxed)) / 1e6 / frames,
++        double(stats.assumed_changed.exchange(0, std::memory_order_relaxed)) / frames,
++        stats.promoted.exchange(0, std::memory_order_relaxed),
++        stats.demoted_unchanged.exchange(0, std::memory_order_relaxed),
++        stats.demoted_gpu_written.exchange(0, std::memory_order_relaxed),
++        stats.hot_gpu_written.exchange(0, std::memory_order_relaxed),
++        stats.hot_no_room.exchange(0, std::memory_order_relaxed));
    }
  }
  
-@@ -494,6 +510,8 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+@@ -343,8 +746,8 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
+   }
+ 
+   // Some texture or buffer is empty, for example - safe to draw in this case.
+-  std::vector<std::pair<uint32_t, uint32_t>> merged_ranges;
+-  merged_ranges.reserve(count);
++  std::vector<std::pair<uint32_t, uint32_t>>& merged_ranges = request_merged_ranges_;
++  merged_ranges.clear();
+   for (size_t i = 0; i < count; ++i) {
+     uint32_t start = ranges[i].first;
+     uint32_t length = ranges[i].second;
+@@ -389,6 +792,16 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
+     }
+   }
+ 
++  // Hashed pages are not protected, so a CPU write since their last upload
++  // was not seen: compare the bytes requested, as of now, as protection
++  // would have had them invalidated by now (a buffer may be written and drawn
++  // from again within a frame).
++  if (hash_enabled_ && !hash_page_list_.empty()) {
++    for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
++      HashCheckRequestedRange(range.first, range.second);
++    }
++  }
++
+   upload_ranges_.clear();
+   auto append_upload_range = [this](uint32_t page_start, uint32_t page_count) {
+     if (!page_count) {
+@@ -465,6 +878,30 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
+     return true;
+   }
+ 
++  if (hash_enabled_ && !hash_page_list_.empty()) {
++    // Copy hashed pages as they are now, before the upload reads them: a write
++    // in between makes the copy older than the upload, which is found as a
++    // change at the next frame start (one extra reload, never a missed one).
++    auto global_lock = global_critical_region_.Acquire();
++    for (const std::pair<uint32_t, uint32_t>& upload_range : upload_ranges_) {
++      for (uint32_t page = upload_range.first; page < upload_range.first + upload_range.second;
++           ++page) {
++        if (IsPageHashed(page)) {
++          shared_memory_hash_stats.uploaded.fetch_add(1, std::memory_order_relaxed);
++          HashPageState& state = hash_page_states_[page];
++          std::memcpy(hash_copies_.data() + (size_t(state.copy_slot) << page_size_log2_),
++                      memory().TranslatePhysical(page << page_size_log2_),
++                      size_t(1) << page_size_log2_);
++          // Just uploaded and copied: later requests of this draw need not
++          // compare it.
++          state.verified_batch = hash_request_batch_;
++          state.verified_start = 0;
++          state.verified_end = uint32_t(1) << page_size_log2_;
++        }
++      }
++    }
++  }
++
+   return UploadRanges(upload_ranges_);
+ }
+ 
+@@ -494,6 +931,15 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
  
    auto global_lock = global_critical_region_.Acquire();
  
 +  const uint32_t requested_page_first = page_first;
 +  const uint32_t requested_page_last = page_last;
++  if (hash_enabled_ && !exact_range) {
++    // A write fault on these pages (exact ranges come from the guest changing
++    // protection or freeing memory).
++    for (uint32_t page = requested_page_first; page <= requested_page_last; ++page) {
++      HashNoteWriteFault(page);
++    }
++  }
    if (!exact_range) {
      // Check if a somewhat wider range (up to 256 KB with 4 KB pages) can be
      // invalidated - if no GPU-written data nearby that was not intended to be
-@@ -514,6 +532,11 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+@@ -514,8 +960,17 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
        page_last =
            (page_last & ~uint32_t(63)) + (std::max(rex::tzcnt(gpu_written_end), uint8_t(1)) - 1);
      }
@@ -3410,12 +4435,70 @@ index ec0df7c..49ebfc9 100644
 +    page_last = std::min(page_last, requested_page_last | block_mask);
    }
  
++  // Hashed pages around the written ones are left alone: their own
++  // comparison at the next frame start finds whether they changed, and
++  // invalidating them here would reload their textures for nothing.
++  bool keep_hashed = !exact_range && IsAnyPageHashed(page_first, page_last);
    for (uint32_t i = block_first; i <= block_last; ++i) {
+     uint64_t invalidate_bits = UINT64_MAX;
+     if (i == block_first) {
+@@ -524,11 +979,42 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+     if (i == block_last && (page_last & 63) != 63) {
+       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+     }
++    if (keep_hashed) {
++      uint64_t requested_bits = UINT64_MAX;
++      if (i == requested_page_first >> 6) {
++        requested_bits &= ~((uint64_t(1) << (requested_page_first & 63)) - 1);
++      }
++      if (i == requested_page_last >> 6 && (requested_page_last & 63) != 63) {
++        requested_bits &= (uint64_t(1) << ((requested_page_last & 63) + 1)) - 1;
++      }
++      invalidate_bits &= ~(hash_pages_[i] & ~requested_bits);
++    }
+     system_page_flags_valid_[i] &= ~invalidate_bits;
+     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
+   }
+ 
+-  FireWatches(page_first, page_last, false);
++  if (!keep_hashed) {
++    FireWatches(page_first, page_last, false);
++  } else {
++    uint32_t run_first = UINT32_MAX;
++    for (uint32_t page = page_first;; ++page) {
++      bool end = page > page_last;
++      if (!end && (!IsPageHashed(page) ||
++                   (page >= requested_page_first && page <= requested_page_last))) {
++        if (run_first == UINT32_MAX) {
++          run_first = page;
++        }
++        continue;
++      }
++      if (run_first != UINT32_MAX) {
++        FireWatches(run_first, page - 1, false);
++        run_first = UINT32_MAX;
++      }
++      if (end) {
++        break;
++      }
++    }
++  }
+ 
+   return std::make_pair(page_first << page_size_log2_, (page_last - page_first + 1)
+                                                            << page_size_log2_);
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 001f36b..989579d 100644
+index 001f36b..3236ca1 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
-@@ -46,6 +46,10 @@
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <iterator>
+@@ -46,6 +47,30 @@
  #include <rex/ui/vulkan/presenter.h>
  #include <rex/ui/vulkan/util.h>
  
@@ -3423,39 +4506,126 @@ index 001f36b..989579d 100644
 +                    "Log where each frame's GPU time goes (draws, render target transfers, "
 +                    "resolves, texture loads, swap), every 120 frames");
 +
++REXCVAR_DEFINE_BOOL(gpu_sync_stats, false, "GPU/Vulkan",
++                    "Log, every 300 frames, how often and how long the GPU thread waited for "
++                    "the GPU to finish, and the guest features that make it wait");
++
++namespace {
++// The GPU thread's waits for the GPU, which stall the guest's frame when they
++// are mid-frame: an occlusion query result (EndGuestOcclusionQuery awaits all
++// queue operations), memory export readback, and the rest. GPU thread only.
++struct GpuSyncStats {
++  uint64_t frames = 0;
++  uint64_t waits = 0;
++  uint64_t wait_ns = 0;
++  uint64_t occlusion_query_ends = 0;
++  uint64_t memexport_fast = 0;
++  uint64_t memexport_full = 0;
++  uint64_t whole_memory_invalidations = 0;
++};
++GpuSyncStats gpu_sync_stats_;
++}  // namespace
++
  // Legacy backend compatibility aliases for shared readback controls.
  REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                      "Read render-to-texture results on the CPU")
-@@ -2289,6 +2293,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+@@ -2289,6 +2314,23 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
      return;
    }
  
 +  GpuProfileEnter(GpuProfileSection::kSwap);
 +
++  if (REXCVAR_GET(gpu_sync_stats) && ++gpu_sync_stats_.frames >= 300) {
++    const double frames = double(gpu_sync_stats_.frames);
++    REXGPU_WARN(
++        "GPU sync, per frame: {:.2f} waits for the GPU ({:.2f} ms), {:.2f} occlusion query ends, "
++        "{:.2f} memexport readbacks ({:.2f} fast, {:.2f} full), {:.2f} whole-memory "
++        "invalidations",
++        double(gpu_sync_stats_.waits) / frames, double(gpu_sync_stats_.wait_ns) / 1e6 / frames,
++        double(gpu_sync_stats_.occlusion_query_ends) / frames,
++        double(gpu_sync_stats_.memexport_fast + gpu_sync_stats_.memexport_full) / frames,
++        double(gpu_sync_stats_.memexport_fast) / frames,
++        double(gpu_sync_stats_.memexport_full) / frames,
++        double(gpu_sync_stats_.whole_memory_invalidations) / frames);
++    gpu_sync_stats_ = {};
++  }
++
    bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
                                              REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
                                              frame_used_async_placeholder_pipeline_;
-@@ -3594,6 +3600,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -3594,6 +3636,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
    SCOPE_profile_cpu_f("gpu");
  #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
  
 +  GpuProfileEnter(GpuProfileSection::kDraw);
 +  ++gpu_profile_draws_;
 +
++  // This draw's vertex, index and texture requests compare each byte of a
++  // hashed page at most once (write_watch_hash).
++  shared_memory_->BeginRequestBatch();
++
    const RegisterFile& regs = *register_file_;
    (void)index_buffer_info;
    auto draw_fail = [&](const char* stage) {
-@@ -4390,6 +4399,9 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -4163,6 +4212,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   } else if (memexport_writes_possible) {
+     // Stream constants can be invalid or dynamic, so exact destinations may be
+     // unknown. Keep invalidation conservative in this case.
++    ++gpu_sync_stats_.whole_memory_invalidations;
+     shared_memory_->RangeWrittenByGpu(0, SharedMemory::kBufferSize);
+   }
+ 
+@@ -4188,6 +4238,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
+   if (!total_size || memexport_ranges_.empty()) {
+     return true;
+   }
++  ++gpu_sync_stats_.memexport_full;
+ 
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+@@ -4265,6 +4316,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
+   if (!total_size || memexport_ranges_.empty()) {
+     return true;
+   }
++  ++gpu_sync_stats_.memexport_fast;
+ 
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+@@ -4390,6 +4442,10 @@ bool VulkanCommandProcessor::IssueCopy() {
      return false;
    }
  
 +  GpuProfileEnter(GpuProfileSection::kResolve);
 +  GpuProfileCountResolve();
++  shared_memory_->BeginRequestBatch();
 +
    ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
    if (readback_mode == ReadbackResolveMode::kDisabled) {
      uint32_t written_address, written_length;
-@@ -5160,11 +5172,16 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -4866,6 +4922,7 @@ bool VulkanCommandProcessor::EndGuestOcclusionQuery(uint32_t sample_count_addres
+       occlusion_query_readback_mapping_ == nullptr) {
+     return false;
+   }
++  ++gpu_sync_stats_.occlusion_query_ends;
+ 
+   uint32_t host_index = active_occlusion_query_.host_index;
+   active_occlusion_query_ = {};
+@@ -4970,9 +5027,14 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+     // defined by vkQueueSubmit additionally include in the first
+     // synchronization scope all commands that occur earlier in submission
+     // order."
++    const auto wait_start = std::chrono::steady_clock::now();
+     VkResult wait_result =
+         dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
+                             submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
++    ++gpu_sync_stats_.waits;
++    gpu_sync_stats_.wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                            std::chrono::steady_clock::now() - wait_start)
++                                            .count());
+     if (wait_result == VK_SUCCESS) {
+       fences_awaited += await_submission - submission_completed_;
+     } else {
+@@ -5160,11 +5222,16 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
      primitive_processor_->BeginSubmission();
  
      texture_cache_->BeginSubmission(GetCurrentSubmission());
@@ -3472,7 +4642,17 @@ index 001f36b..989579d 100644
  
      // Reset bindings that depend on transient data.
      std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
-@@ -5229,11 +5246,181 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -5223,17 +5290,191 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+ 
+     primitive_processor_->BeginFrame();
+ 
++    // Before anything of the frame is requested: hashed pages that changed are
++    // invalidated now, so this frame's draws load them (write_watch_hash).
++    shared_memory_->BeginFrame();
++
+     texture_cache_->BeginFrame();
+   }
+ 
    return true;
  }
  
@@ -3654,7 +4834,7 @@ index 001f36b..989579d 100644
    // Make sure everything needed for submitting exist.
    if (submission_open_) {
      if (fences_free_.empty()) {
-@@ -5998,9 +6185,14 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
+@@ -5998,9 +6239,14 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
    if (draw_util::IsPrimitiveLine(regs)) {
      flags |= SpirvShaderTranslator::kSysFlag_PrimitiveLine;
    }
@@ -3673,10 +4853,36 @@ index 001f36b..989579d 100644
    if (rb_depth_info.depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {
      flags |= SpirvShaderTranslator::kSysFlag_DepthFloat24;
 diff --git a/src/graphics/vulkan/deferred_command_buffer.cpp b/src/graphics/vulkan/deferred_command_buffer.cpp
-index b49e033..ad60ade 100644
+index b49e033..7fb0565 100644
 --- a/src/graphics/vulkan/deferred_command_buffer.cpp
 +++ b/src/graphics/vulkan/deferred_command_buffer.cpp
-@@ -272,6 +272,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -29,7 +30,7 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
+ }
+ 
+ void DeferredCommandBuffer::Reset() {
+-  command_stream_.clear();
++  command_stream_size_ = 0;
+ }
+ 
+ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -40,7 +41,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+   const ui::vulkan::VulkanDevice::Functions& dfn =
+       command_processor_.GetVulkanDevice()->functions();
+   const uintmax_t* stream = command_stream_.data();
+-  size_t stream_remaining = command_stream_.size();
++  size_t stream_remaining = command_stream_size_;
+   while (stream_remaining) {
+     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
+     stream += kCommandHeaderSizeElements;
+@@ -272,6 +273,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
                                  args.query_count);
        } break;
  
@@ -3688,6 +4894,20 @@ index b49e033..ad60ade 100644
        case Command::kVkSetBlendConstants: {
          auto& args = *reinterpret_cast<const ArgsVkSetBlendConstants*>(stream);
          dfn.vkCmdSetBlendConstants(command_buffer, args.blend_constants);
+@@ -416,8 +422,11 @@ void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering
+ void* DeferredCommandBuffer::WriteCommand(Command command, size_t arguments_size_bytes) {
+   size_t arguments_size_elements =
+       (arguments_size_bytes + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);
+-  size_t offset = command_stream_.size();
+-  command_stream_.resize(offset + kCommandHeaderSizeElements + arguments_size_elements);
++  size_t offset = command_stream_size_;
++  command_stream_size_ = offset + kCommandHeaderSizeElements + arguments_size_elements;
++  if (command_stream_size_ > command_stream_.size()) {
++    command_stream_.resize(std::max(command_stream_size_, command_stream_.size() * 2));
++  }
+   CommandHeader& header = *reinterpret_cast<CommandHeader*>(command_stream_.data() + offset);
+   header.command = command;
+   header.arguments_size_elements = uint32_t(arguments_size_elements);
 diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
 index 91ac08f..6cd331c 100644
 --- a/src/graphics/vulkan/pipeline_cache.cpp

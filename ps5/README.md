@@ -138,7 +138,7 @@ OPTIONS in the main menu and in the pause menu has a **PS5 OPTIONS** entry
 
 | Setting | Choices | Notes |
 |---|---|---|
-| 3D resolution | 1280x720, 2560x1440, 3840x2160 | after a restart. All three hold 60 FPS in a match on a PS5 |
+| 3D resolution | 1280x720, 2560x1440, 3840x2160 | after a restart. All three hold 60 FPS in a match on a PS5 (measured at 3840x2160, with brief dips in a few heavier moments) |
 | Anti-aliasing | off, FXAA, FXAA Extreme | after a restart |
 | Sharpening / scaling | Bilinear, CAS, FSR | after a restart. How the picture is scaled to the screen: FSR 1 for 720p and 1440p, CAS to sharpen at any size |
 | Frame rate | 60, 120 | after a restart. At 120 the game steps 1/120 s a frame, as it stepped 1/50 s on a 50 Hz console. Needs 120 Hz output on the console and the TV (with VRR off for now), and a match does not hold 120 yet: see the changelog |
@@ -153,7 +153,8 @@ OPTIONS in the main menu and in the pause menu has a **PS5 OPTIONS** entry
 | `--watch_experiment=true` | with the above: a different write-watch setting in each window, to re-tune `src/main.cpp` |
 | `--gpu_profile=true` | every 120 frames in the log: the GPU time of a frame by kind of work (draws, render target transfers, clears, resolves, texture loads, swap), and the presenter's own pass to the screen |
 | `--host_msaa_at_scale=false` | at 2560x1440 and 3840x2160, draws the game's 4x MSAA passes with one sample instead of four: less GPU time, edges less smooth. An experiment to compare with `--gpu_profile=true` |
-| L3 + R3 + touch pad click | a ten-second sampling profile of every runtime thread in `diagnostics/profile`; read it with `tools/read_profile.py DIR` |
+| `--write_watch_hash=false` | turns off write-watch hashing, which is on by default: memory the game writes on most frames is compared with its last upload, when it is next read and at each frame start, instead of being write-protected. Off, a 4K match runs at about 56 fps. With `--frame_stats=true`, a second line reports what hashing did; `--write_watch_hash_max_mb` (16) bounds the memory it compares |
+| L3 + R3 + touch pad click | a ten-second sampling profile of every runtime thread in `diagnostics/profile`. Fetch it after the log says `Profile: done`, and read it with `tools/read_profile.py DIR`, which finds the matching ELF by build id in `dist/ps5/elf` (`link-package.sh` keeps the last ten) |
 | `--ps5_thread_dump_seconds=N` | every N seconds, each thread's stack in `diagnostics/threads`, for a hang; read with `tools/read_thread_dump.py` |
 | `-DTT_PS5_HEAP_DEBUG=ON` (cmake) | red zones and a quarantine on every allocation, reported in `diagnostics/heap_debug.log` |
 

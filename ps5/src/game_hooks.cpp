@@ -204,6 +204,49 @@ void BeforeSwap() {
           double(protects) / frames,
           double(protect_ns) / 1e6 / frames,
           double(faults) / frames);
+#if REX_PLATFORM_PS5
+      // Write-watch hashing (write_watch_hash), only when it has done something:
+      // pages compared instead of watched at frame starts and at requests, how
+      // many were found changed (each one a write fault and protection changes
+      // before), and the frame-start comparison time.
+      {
+        rex::graphics::SharedMemoryHashStats& hash = rex::graphics::shared_memory_hash_stats;
+        const uint32_t hashed = hash.hashed_pages.load(std::memory_order_relaxed);
+        const uint64_t checked = hash.checked.exchange(0, std::memory_order_relaxed);
+        const uint64_t changed = hash.changed.exchange(0, std::memory_order_relaxed);
+        const uint64_t check_ns = hash.check_ns.exchange(0, std::memory_order_relaxed);
+        const uint64_t not_valid = hash.not_valid.exchange(0, std::memory_order_relaxed);
+        const uint64_t uploaded = hash.uploaded.exchange(0, std::memory_order_relaxed);
+        const uint64_t promoted = hash.promoted.exchange(0, std::memory_order_relaxed);
+        const uint64_t demoted_unchanged = hash.demoted_unchanged.exchange(0, std::memory_order_relaxed);
+        const uint64_t demoted_gpu_written =
+            hash.demoted_gpu_written.exchange(0, std::memory_order_relaxed);
+        const uint64_t hot_gpu_written = hash.hot_gpu_written.exchange(0, std::memory_order_relaxed);
+        const uint64_t request_checks = hash.request_checks.exchange(0, std::memory_order_relaxed);
+        const uint64_t request_changed = hash.request_changed.exchange(0, std::memory_order_relaxed);
+        const uint64_t request_ns = hash.request_ns.exchange(0, std::memory_order_relaxed);
+        const uint64_t request_skipped = hash.request_skipped.exchange(0, std::memory_order_relaxed);
+        const uint64_t request_bytes = hash.request_bytes.exchange(0, std::memory_order_relaxed);
+        const uint64_t assumed_changed = hash.assumed_changed.exchange(0, std::memory_order_relaxed);
+        const uint64_t hot_no_room = hash.hot_no_room.exchange(0, std::memory_order_relaxed);
+        if (hashed || checked || promoted || demoted_unchanged || demoted_gpu_written ||
+            hot_gpu_written || hot_no_room) {
+          REXLOG_INFO(
+              "Frame stats, write-watch hashing: {} pages hashed; per frame {:.1f} compared, "
+              "{:.2f} changed, {:.1f} out of date, {:.1f} uploaded, {:.3f} ms; requests {:.1f} "
+              "compared, {:.2f} changed, {:.1f} skipped, {:.0f} KB, ~{:.3f} ms; {:.1f} assumed changed; {} "
+              "promoted, {} watched again (unchanged), {} watched "
+              "again (GPU-written); hot pages not hashed: {} GPU-written, {} no room",
+              hashed, double(checked) / frames, double(changed) / frames,
+              double(not_valid) / frames, double(uploaded) / frames,
+              double(check_ns) / 1e6 / frames, double(request_checks) / frames,
+              double(request_changed) / frames, double(request_skipped) / frames,
+              double(request_bytes) / 1024.0 / frames,
+              double(request_ns) / 1e6 / frames, double(assumed_changed) / frames, promoted, demoted_unchanged, demoted_gpu_written,
+              hot_gpu_written, hot_no_room);
+        }
+      }
+#endif
       window_start = now;
       frames = 0;
       late_frames = 0;

@@ -5,14 +5,25 @@ from has its own history in the root `CHANGELOG.md`.
 
 ## Unreleased
 
+- **A 3840x2160 match holds 60 frames per second.** It ran at about 56, so
+  the TV repeated a frame every second or so. The GPU command thread was the
+  limit: memory the game rewrites every frame was write-protected again after
+  each upload, at about 150 protection changes and 75 write faults a frame.
+  That memory is now compared with its last upload instead (write-watch
+  hashing, `--write_watch_hash`, on by default), and the thread no longer
+  zero-fills each recorded command or allocates per draw. Work per match
+  frame went from about 17.5 ms to about 4.5 ms.
+- The L3 + R3 + touch pad profiler works again: no file I/O in its signal
+  handler (a match dropped to about 1 frame per second while it ran), and
+  each build gets an id, so `read_profile.py` symbolizes against the right
+  ELF or refuses.
 - **FRAME RATE in PS5 OPTIONS: 60 or 120.** The game derives its time step
   from the refresh rate the system reports (it ran at 1/50 s on 50 Hz
   consoles), so reporting 120 makes it step 1/120 s; the frame pacer and the
   display mode follow the same setting. 30 fps movies are paced to stay at
   real speed at 120 (a native edit to the Bink player). Not yet useful in a
-  match: a 4K match frame takes about 18 ms of CPU time, most of it
-  write-watch (memory protection) work, against the 8.3 ms 120 needs. The
-  display offers 120 Hz only with VRR off for now.
+  match: the GPU command thread is still busy about 90% of a 60 Hz frame in
+  a 4K match. The display offers 120 Hz only with VRR off for now.
 - Fixed: opening PS5 OPTIONS overwrote SHARPENING / SCALING with the button
   icon choice, and leaving it saved Bilinear over a saved CAS or FSR.
 - `--gpu_profile=true` now separates clears from transfers, counts resolve
